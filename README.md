@@ -2,7 +2,7 @@
 
 **Conversor de archivos que funciona entero en el navegador.** Imágenes, audio, vídeo,
 documentos, hojas de cálculo, datos, comprimidos, fuentes y subtítulos: **81 formatos
-de entrada y 1.458 conversiones**, más **50 operaciones de texto** (Base64, URL, hex,
+de entrada y 1.460 conversiones**, más **53 operaciones de texto** (Base64, URL, hex,
 JWT, hashes…), sin servidor, sin subir nada y sin dependencias de terceros en tiempo de
 ejecución. Pensado para publicarse en **GitHub Pages**.
 
@@ -12,8 +12,12 @@ ejecución. Pensado para publicarse en **GitHub Pages**.
   la página no puede conectarse a ningún otro dominio.
 - **Detección por firma.** El formato se identifica por los *magic bytes*, no solo por la
   extensión, y avisa si no coinciden (p. ej. un `.pdf` que en realidad es un ZIP).
-- **Por lotes.** Arrastra o pega varios archivos, conviértelos todos a un formato común,
-  únelos en un PDF o descárgalo todo en un ZIP.
+- **Por lotes.** Arrastra o pega archivos (o carpetas enteras), conviértelos todos a un
+  formato común, ordénalos y únelos en un PDF, o descárgalo todo en un ZIP.
+- **PDF.** Extrae páginas sueltas (`1-3, 5, 8-`), sepáralo en un PDF por página, conviértelo
+  en imágenes o en Word y une varios. Abre los protegidos si das la contraseña.
+- **Sin conexión.** Tras la primera visita funciona sin internet y se puede instalar como
+  aplicación. Cada librería se guarda la primera vez que se usa.
 - **Texto en vivo.** La pestaña *Texto* codifica, decodifica, transforma y calcula hashes
   mientras escribes, sugiere la decodificación adecuada (Base64, JWT, URL, hex…) y permite
   encadenar operaciones. Lo que escribes no se guarda en ningún sitio.
@@ -23,14 +27,14 @@ ejecución. Pensado para publicarse en **GitHub Pages**.
 | Grupo | Operaciones |
 |---|---|
 | Codificar | Base64, Base64URL, Base32, hexadecimal, `\x` hex, URL (componente, todos los caracteres, completa), formulario (`+`), entidades HTML, HTML numérico, escapes Unicode/JS, cadena JSON, Quoted-printable, binario, decimal, Punycode (IDN), ROT13, ROT47 |
-| Decodificar | Base64/Base64URL, Base32, hexadecimal (admite `0x`, `\x`, espacios, `:`), URL, formulario, entidades HTML (con nombre y numéricas), escapes Unicode/JS, cadena JSON, Quoted-printable, binario, decimal, Punycode, **JWT** (cabecera, carga, fechas `iat`/`nbf`/`exp`, avisos de `alg: none`, sin firma o caducado) |
+| Decodificar | Base64/Base64URL, Base32, hexadecimal (admite `0x`, `\x`, espacios, `:`), URL, formulario, entidades HTML (con nombre y numéricas), escapes Unicode/JS, cadena JSON, Quoted-printable, binario, decimal, Punycode, fechas Unix (s, ms, µs, ns), **JWT** (cabecera, carga, fechas `iat`/`nbf`/`exp`, avisos de `alg: none`, sin firma o caducado) |
 | Hashes | MD5, SHA-1, SHA-256, SHA-384, SHA-512, SHA3-256, SHA3-512, Keccak-256, MD4, CRC32, **NTLM**, **HMAC** (SHA-1/256/384/512, MD5); salida en hex, HEX o Base64 |
-| Transformar | MAYÚSCULAS, minúsculas, tipo título, camelCase, PascalCase, snake_case, kebab-case, CONSTANT_CASE, slug, quitar acentos, invertir (respeta emoji), ordenar líneas, quitar duplicadas/vacías, recortar espacios |
+| Transformar | Formatear y minificar JSON (sin redondear números grandes), MAYÚSCULAS, minúsculas, tipo título, camelCase, PascalCase, snake_case, kebab-case, CONSTANT_CASE, slug, quitar acentos, invertir (respeta emoji), ordenar líneas, quitar duplicadas/vacías, recortar espacios |
 
 La entrada puede leerse como **texto UTF-8, hexadecimal o Base64**, así que conversiones
 como hex → Base64 o el hash de unos bytes en hex son directas. SHA-1/SHA-2 usan WebCrypto;
 MD5, MD4, SHA-3, Keccak y CRC32 están implementados en `js/text/hash.js` y verificados
-contra `hashlib` de Python (longitudes de 0 a 300 bytes y 1 MB) y vectores de las RFC.
+contra OpenSSL y los vectores de las RFC en `tests/unit/`.
 
 Para archivos, el destino **Hashes** de cualquier archivo genera un `.txt` con todos los
 valores y líneas compatibles con `md5sum`/`sha256sum`; se calcula en un Worker para no
@@ -50,9 +54,12 @@ bloquear la página.
 
 2. En el repositorio: **Settings → Pages → Build and deployment → Source: GitHub Actions**.
 3. El workflow `.github/workflows/deploy.yml` se ejecuta en cada push a `main`: instala las
-   dependencias exactas del `package-lock.json` (`npm ci --ignore-scripts`), copia las
-   librerías a `vendor/` y publica. En 1–2 minutos estará en
-   `https://TU_USUARIO.github.io/converter/`.
+   dependencias exactas del `package-lock.json` (`npm ci --ignore-scripts`), monta el sitio
+   (`npm run build`), lo prueba en Chrome y, solo si todo pasa, publica ese mismo sitio. En
+   unos minutos estará en `https://TU_USUARIO.github.io/converter/`. En los *pull requests*
+   se prueba, pero no se publica.
+4. Opcional: cambia en `index.html` las URL de `og:url` y `og:image` por las tuyas (son las
+   de la vista previa al compartir el enlace).
 
 El sitio funciona en cualquier subruta (todas las rutas son relativas), así que también
 vale como sitio de usuario (`TU_USUARIO.github.io`) o con dominio propio.
@@ -77,11 +84,12 @@ git add vendor && git commit -m "Librerías" && git push
 
 Y en **Settings → Pages** elige *Deploy from a branch* → `main` → `/ (root)`. El archivo
 más grande es `vendor/ffmpeg-core/ffmpeg-core.wasm` (~32 MB), por debajo del límite de
-100 MB por archivo de GitHub.
+100 MB por archivo de GitHub. Publicado así no hay modo sin conexión, que prepara
+`npm run build`.
 
 ## Desarrollo local
 
-Requiere Node.js 20 o superior.
+Requiere Node.js 22 o superior.
 
 ```bash
 npm ci           # dependencias exactas
@@ -90,7 +98,23 @@ npm run serve    # http://localhost:8080/converter/  (imita GitHub Pages)
 ```
 
 No hay paso de compilación: el código está en `js/` como módulos ES nativos y se puede
-editar y recargar directamente.
+editar y recargar directamente. `npm run build` solo copia a `_site/` lo que se publica y
+genera la lista de archivos del modo sin conexión (`SITE=_site npm run serve` lo sirve).
+
+### Pruebas
+
+```bash
+npm test                                # todas
+npm run test:unit                       # lógica pura, en Node
+npm run test:browser                    # conversiones reales en Chrome o Edge
+npm run test:browser -- imagen pdf      # solo algunas suites
+SITE=_site npm run test:browser         # sobre el sitio construido, con prueba sin conexión
+```
+
+Las de navegador no necesitan dependencias: `tests/browser/run.mjs` abre el Chrome o Edge
+instalado (o el de `CHROME_PATH`) y convierte archivos de verdad entre todos los formatos
+dentro de la página, con su misma CSP. Si cambias el catálogo de formatos, `npm run docs`
+actualiza las tablas de este README.
 
 ## Cómo funciona
 
@@ -104,6 +128,8 @@ js/formats.js         Catálogo de formatos (extensiones, MIME, categoría)
 js/detect.js          Detección por firma (magic bytes) + extensión
 js/options.js         Ajustes de conversión y cuándo se muestran
 js/loaders.js         Carga perezosa de librerías (solo lo que se usa)
+js/zip.js             Creación de ZIP (lotes, combinados y conversiones)
+js/theme.js           Tema claro/oscuro, aplicado antes de pintar la página
 js/converters/        Un módulo por familia: image, media, document, sheet,
                       data, archive, font, subtitle, generic
 js/doc/               Documentos: lectores → HTML intermedio → escritores
@@ -111,8 +137,12 @@ js/data/              JSON, YAML, TOML, XML, INI
 js/text-tool.js       Pestaña Texto (resultado en vivo, sugerencias, encadenado)
 js/text/              Codificaciones, transformaciones y hashes de texto
 js/workers/           Código aislado en Workers (7-Zip, WOFF2, hashes de archivos)
+sw.js                 Modo sin conexión (service worker)
 scripts/vendor.mjs    Copia librerías de node_modules a vendor/
+scripts/build-site.mjs  Monta _site/, lo que se publica
+scripts/docs.mjs      Tablas de formatos de este README
 scripts/serve.mjs     Servidor local bajo /converter/
+tests/                Pruebas unitarias y de navegador
 ```
 
 - **Rutas.** Cada conversor declara rutas `{ from: [...], to: [...], run }`. El motor
@@ -128,7 +158,11 @@ scripts/serve.mjs     Servidor local bajo /converter/
 - **Audio y vídeo.** ffmpeg.wasm con el núcleo de un hilo (GitHub Pages no permite las
   cabeceras COOP/COEP que exige `SharedArrayBuffer`). El núcleo (~32 MB) se descarga solo
   la primera vez que se convierte audio o vídeo y queda en la caché del navegador. Los
-  archivos de entrada se montan con WORKERFS, sin copiarlos a memoria.
+  archivos de entrada se montan con WORKERFS, sin copiarlos a memoria. `vendor.mjs` corrige
+  una fuga de pila del núcleo que lo hacía fallar tras una decena de conversiones seguidas.
+- **Sin conexión.** `sw.js` guarda la aplicación entera por versión (nunca mezcla archivos de
+  dos versiones) y cada librería de `vendor/` al usarla. Cuando hay una versión nueva, la
+  página lo avisa y se actualiza al aceptarlo.
 - **Imágenes.** Canvas del navegador más UTIF (TIFF), libheif (HEIC), ag-psd (PSD),
   gifenc (GIF), libaom vía jSquash (AVIF), ImageTracer (vectorizado a SVG) y codificadores
   propios de BMP e ICO (multitamaño).
@@ -149,16 +183,18 @@ scripts/serve.mjs     Servidor local bajo /converter/
   relajar la CSP de la página, se ejecuta en un Worker sin acceso al DOM.
 - **Documentos inertes.** El HTML de entrada se procesa con `DOMParser` (no ejecuta
   scripts ni carga recursos) y se eliminan `script`, `iframe`, `object`, manejadores `on*`
-  y URLs `javascript:`. Las imágenes solo se incrustan si son `data:` o `blob:`: nunca se
+  y URLs `javascript:` (también camufladas con espacios o saltos de línea). Las imágenes solo se incrustan si son `data:` o `blob:`: nunca se
   descarga nada desde un documento.
+- **Comprimidos hostiles.** Las rutas con `../`, unidades o barras iniciales se neutralizan
+  al extraer y al recomprimir.
 - **Nombres y mensajes** del usuario se insertan siempre con `textContent`.
 - **CSV injection.** Opción para neutralizar celdas que empiezan por `=`, `+`, `-` o `@`.
 - **Cadena de suministro.** Versiones exactas en `package-lock.json`, `npm ci
   --ignore-scripts`, Actions fijadas por commit y Dependabot para actualizaciones menores.
   `scripts/vendor.mjs` falla si algún módulo importa un paquete que no se haya copiado.
 - **Privacidad.** Sin cookies ni analítica. `localStorage` solo guarda tema, ajustes y el
-  último formato elegido por tipo; la contraseña de comprimidos, el texto de la pestaña
-  *Texto* y las claves HMAC nunca se guardan.
+  último formato elegido por tipo; las contraseñas, los recortes, los intervalos de páginas,
+  el texto de la pestaña *Texto* y las claves HMAC nunca se guardan.
 
 ## Limitaciones conocidas
 
@@ -167,6 +203,8 @@ scripts/serve.mjs     Servidor local bajo /converter/
   recodificar» cuando solo cambies de contenedor (MP4 ↔ MKV ↔ MOV…).
 - **PDF → Word/texto** extrae el texto con heurísticas (párrafos, encabezados por tamaño
   de letra); no reconstruye la maquetación ni hace OCR de escaneos (para eso, PDF → PNG).
+- **PDF protegidos.** Con su contraseña se convierten a imágenes, Word o texto, pero no se
+  pueden unir ni separar: pdf-lib no descifra.
 - **PPTX** se convierte en un documento con el texto, tablas e imágenes de cada
   diapositiva, no en una reproducción visual.
 - **Fuentes CJK y emoji** no están en DejaVu: en los PDF generados aparecen como `?`.
@@ -179,6 +217,8 @@ scripts/serve.mjs     Servidor local bajo /converter/
 Además de lo que indica cada tabla, **cualquier archivo** (incluidos ejecutables, bases de
 datos u otros formatos desconocidos) puede comprimirse en ZIP o GZIP, convertirse a
 Base64, Data URI o volcado hexadecimal y obtener sus hashes.
+
+<!-- formatos: generado con npm run docs -->
 
 ### Imagen
 
@@ -235,7 +275,7 @@ Base64, Data URI o volcado hexadecimal y obtener sus hashes.
 
 | Entrada | Extensiones | Se convierte a |
 |---|---|---|
-| PDF | `.pdf` | PNG (una imagen por página), JPG (una imagen por página), DOCX (Word), ODT (LibreOffice), RTF, EPUB, HTML, Markdown, Texto plano |
+| PDF | `.pdf` | PNG (una imagen por página), JPG (una imagen por página), PDF (extraer páginas), PDF por página, DOCX (Word), ODT (LibreOffice), RTF, EPUB, HTML, Markdown, Texto plano |
 | DOCX (Word) | `.docx` `.docm` `.dotx` | PDF, ODT (LibreOffice), RTF, EPUB, HTML, Markdown, Texto plano, XLSX (tablas del documento), XLS (Excel 97-2003), XLSB, ODS (LibreOffice), CSV (tablas del documento), CSV para Excel en español (;), TSV, JSON |
 | ODT (LibreOffice) | `.odt` | PDF, DOCX (Word), RTF, EPUB, HTML, Markdown, Texto plano, XLSX (tablas del documento), XLS (Excel 97-2003), XLSB, ODS (LibreOffice), CSV (tablas del documento), CSV para Excel en español (;), TSV, JSON |
 | RTF | `.rtf` | PDF, DOCX (Word), ODT (LibreOffice), EPUB, HTML, Markdown, Texto plano |
@@ -310,6 +350,8 @@ Base64, Data URI o volcado hexadecimal y obtener sus hashes.
 | Entrada | Extensiones | Se convierte a |
 |---|---|---|
 | Base64 | `.b64` `.base64` | Decodificar Base64 → archivo |
+
+<!-- /formatos -->
 
 ## Licencia
 
