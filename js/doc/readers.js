@@ -2,7 +2,7 @@
 
 import { loadMarked, loadMammoth, loadFflate, openPdf } from '../loaders.js';
 import { makeHub, escapeText } from './hub.js';
-import { decodeText, fail, bytesToBase64 } from '../util.js';
+import { fail, bytesToBase64, parsePages, throwIfAborted } from '../util.js';
 
 const u8 = (s) => new TextDecoder('utf-8').decode(s);
 const xml = (s) => {
@@ -27,8 +27,15 @@ const resolvePath = (base, rel) => {
 
 export async function readMarkdown(text) {
   const { marked } = await loadMarked();
+  // Cabecera YAML («front matter»): son metadatos, no contenido
+  let title = '';
+  const front = /^\uFEFF?---[ \t]*\r?\n((?:[\w-]+[ \t]*:.*\r?\n|[ \t#-].*\r?\n|\r?\n)*?)(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/.exec(text);
+  if (front && /^[\w-]+[ \t]*:/m.test(front[1])) {
+    text = text.slice(front[0].length);
+    title = /^title[ \t]*:[ \t]*(.*?)[ \t]*$/im.exec(front[1])?.[1].replace(/^(["'])(.*)\1$/, '$2') || '';
+  }
   const html = marked.parse(text, { gfm: true, async: false });
-  return makeHub(`<body>${html}</body>`);
+  return makeHub(`<body>${html}</body>`, title);
 }
 
 export function readText(text) {
@@ -60,12 +67,14 @@ export async function readDocx(bytes) {
 // ---------------------------------------------------------------- PDF
 
 export async function readPdf(bytes, ctx) {
-  const pdf = await openPdf(bytes.slice());
+  const pdf = await openPdf(bytes.slice(), ctx?.opts?.password);
   const pages = [];
   const sizes = new Map(); // tamaño -> nº de caracteres
-  for (let p = 1; p <= pdf.numPages; p++) {
-    ctx?.progress?.(p / pdf.numPages, `Leyendo página ${p} de ${pdf.numPages}`);
-    const page = await pdf.getPage(p);
+  const wanted = parsePages(ctx?.opts?.pages, pdf.numPages);
+  for (const [i, index] of wanted.entries()) {
+    throwIfAborted(ctx?.signal);
+    ctx?.progress?.(i / wanted.length, `Leyendo página ${i + 1} de ${wanted.length}`);
+    const page = await pdf.getPage(index + 1);
     const tc = await page.getTextContent();
     const lines = [];
     let cur = null;
@@ -273,7 +282,8 @@ export function readRtf(src) {
   const html = document.implementation.createHTMLDocument('');
   const body = html.body;
   const stack = [];
-  let st = { b: false, i: false, u: false, s: false, skip: false, uc: 1, pict: null };
+  // `field`/`inst`: campo de Word en curso y su instrucción (de ahí salen los enlaces)
+  let st = { b: false, i: false, u: false, s: false, skip: false, uc: 1, pict: null, field: null, inst: null };
   let runs = [];        // [{text, b, i, u, s}] | {img} | {br}
   let para = { level: 0, intbl: false };
   let table = null; let row = null; let cell = null;
@@ -287,9 +297,11 @@ export function readRtf(src) {
   };
   const addText = (t) => {
     if (st.skip || !t) return;
+    if (st.inst) { st.inst.text += t; return; }
+    const href = st.field?.href || null;
     const last = runs[runs.length - 1];
-    if (last && last.text !== undefined && last.b === st.b && last.i === st.i && last.u === st.u && last.s === st.s) last.text += t;
-    else runs.push({ text: t, b: st.b, i: st.i, u: st.u, s: st.s });
+    if (last && last.text !== undefined && last.b === st.b && last.i === st.i && last.u === (st.u && !href) && last.s === st.s && last.href === href) last.text += t;
+    else runs.push({ text: t, b: st.b, i: st.i, u: st.u && !href, s: st.s, href });
   };
   const renderRuns = (target) => {
     for (const r of runs) {
@@ -299,6 +311,7 @@ export function readRtf(src) {
       for (const [k, tag] of [['s', 's'], ['u', 'u'], ['i', 'em'], ['b', 'strong']]) {
         if (r[k]) { const w = html.createElement(tag); w.append(node); node = w; }
       }
+      if (r.href) { const a = html.createElement('a'); a.setAttribute('href', r.href); a.append(node); node = a; }
       target.append(node);
     }
     runs = [];
@@ -335,7 +348,10 @@ export function readRtf(src) {
           runs.push({ img: dataUri(b, p.type) });
         }
       }
-      st = stack.pop() || st; i++; continue;
+      const { inst } = st;
+      st = stack.pop() || st;
+      if (inst && !st.inst && st.field) st.field.href = /HYPERLINK\s+"([^"]+)"/i.exec(inst.text)?.[1] || null;
+      i++; continue;
     }
     if (ch === '\\') {
       const nx = src[i + 1];
@@ -351,8 +367,10 @@ export function readRtf(src) {
         if (word !== 'u' && word !== 'bin') flushBytes();
         if (pendingSkip && word !== 'u') { pendingSkip--; continue; }
         // {\*\destino}: se ignora salvo las imágenes de Word (\shppict)
+        if (word === 'fldinst' && st.field && !st.skip) { st.star = false; st.inst = { text: '' }; continue; }
         if (st.star) { st.star = false; if (word !== 'shppict') st.skip = true; continue; }
-        if (st.skip) continue;
+        if (st.skip || st.inst) continue;
+        if (word === 'field') { st.field = { href: null }; continue; }
         if (st.pict) {
           if (word === 'pngblip') st.pict.type = 'image/png';
           else if (word === 'jpegblip') st.pict.type = 'image/jpeg';
@@ -603,5 +621,3 @@ export async function readDocument(input, ctx) {
     default: return fail(`No se puede leer ${input.format} como documento.`);
   }
 }
-
-export { decodeText };

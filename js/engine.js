@@ -1,8 +1,9 @@
 // Motor: registro de rutas de conversión y ejecución.
 // Cada módulo de converters/ exporta { id, routes: [{ from, to, run, ... }] }.
 
-import { FORMATS, CATEGORIES, splitName, fmt } from './formats.js';
-import { decodeText, fail } from './util.js';
+import { FORMATS, CATEGORIES, splitName, fmt, formatFromName } from './formats.js';
+import { decodeText, fail, throwIfAborted } from './util.js';
+import { makeZip } from './zip.js';
 
 import image from './converters/image.js';
 import media from './converters/media.js';
@@ -38,6 +39,8 @@ export class Input {
   }
   async bytes() { return (this._bytes ??= new Uint8Array(await this.file.arrayBuffer())); }
   async text() { return (this._text ??= decodeText(await this.bytes())); }
+  /** Suelta el contenido leído: con muchos archivos en cola la memoria se acumularía. */
+  release() { this._bytes = undefined; this._text = undefined; }
 }
 
 function excluded(r, from, to) {
@@ -83,6 +86,13 @@ export function outputName(input, to, suffix = '') {
   return name;
 }
 
+/** Pone el tipo MIME a las salidas que no lo traen (vista previa y descargas en móviles). */
+function typed(blob, name, to) {
+  if (blob.type && blob.type !== 'application/octet-stream') return blob;
+  const mime = FORMATS[to].variant ? FORMATS[formatFromName(name)]?.mime : FORMATS[to].mime;
+  return mime ? blob.slice(0, blob.size, mime) : blob;
+}
+
 /**
  * Convierte `input` al formato `to`.
  * ctx = { opts, progress(fraccion|null, texto), signal }
@@ -95,7 +105,10 @@ export async function convert(input, to, ctx) {
   const list = Array.isArray(result) ? result : [result];
   if (!list.length) fail('La conversión no produjo ningún archivo.');
   if (list.length === 1 && !(list[0].blob || list[0]).size && to !== 'unpack') fail('La conversión produjo un archivo vacío.');
-  return list.map((o) => (o instanceof Blob ? { blob: o, name: outputName(input, to) } : { name: o.name || outputName(input, to), blob: o.blob }));
+  return list.map((o) => {
+    const name = (!(o instanceof Blob) && o.name) || outputName(input, to);
+    return { name, blob: typed(o instanceof Blob ? o : o.blob, name, to) };
+  });
 }
 
 /** Opciones que admite la ruta de un par concreto. */
@@ -121,18 +134,10 @@ export const MERGES = [
     accepts: () => true,
     options: [],
     async run(inputs, ctx) {
-      const { loadFflate } = await import('./loaders.js');
-      const { zipSync } = await loadFflate();
-      const entries = {};
-      const used = new Set();
-      for (const [i, inp] of inputs.entries()) {
-        ctx.progress(i / inputs.length, `Añadiendo ${inp.name}`);
-        let name = inp.name;
-        for (let k = 2; used.has(name.toLowerCase()); k++) name = `${inp.base} (${k})${inp.ext ? '.' + inp.ext : ''}`;
-        used.add(name.toLowerCase());
-        entries[name] = [await inp.bytes(), { level: 6 }];
-      }
-      return [{ name: 'archivos.zip', blob: new Blob([zipSync(entries)], { type: 'application/zip' }) }];
+      const blob = await makeZip(inputs.map((inp) => ({ name: inp.name, blob: inp.file })), {
+        onFile: (f, i) => { throwIfAborted(ctx.signal); ctx.progress(i / inputs.length, `Añadiendo ${f.name}`); },
+      });
+      return [{ name: 'archivos.zip', blob }];
     },
   },
 ];

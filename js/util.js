@@ -76,11 +76,88 @@ export const nextFrame = () => new Promise((r) => setTimeout(r, 0));
 /** Nombre de archivo seguro (sin rutas ni caracteres problemáticos). */
 export const safeName = (s) => String(s).replace(/[\\/:*?"<>|\u0000-\u001f]+/g, '_').trim() || 'archivo';
 
-/** Descarga con progreso, devolviendo un Blob. */
-export async function fetchWithProgress(url, onProgress, signal) {
+/**
+ * Ruta interna de un comprimido sin salirse de su carpeta: quita «..», unidades
+ * («C:») y barras iniciales, que un archivo hostil usa para escribir donde no debe.
+ */
+export const safePath = (p) => String(p).replace(/\\/g, '/').replace(/^[A-Za-z]:/, '').split('/')
+  .filter((s) => s && s !== '.' && s !== '..').join('/') || 'archivo';
+
+/**
+ * Devuelve una función que evita nombres repetidos añadiendo « (2)», « (3)»…
+ * `fold` ignora mayúsculas, como hacen Windows y macOS.
+ */
+export function uniqueNamer(fold = true) {
+  const used = new Set();
+  const key = (n) => (fold ? n.toLowerCase() : n);
+  return (name) => {
+    const dot = name.lastIndexOf('.');
+    const cut = dot > name.lastIndexOf('/') + 1 ? dot : name.length;
+    let n = name;
+    for (let k = 2; used.has(key(n)); k++) n = `${name.slice(0, cut)} (${k})${name.slice(cut)}`;
+    used.add(key(n));
+    return n;
+  };
+}
+
+/** `promise`, o un AbortError en cuanto se cancele (aunque el trabajo no sepa parar). */
+export function abortable(promise, signal) {
+  if (!signal) return promise;
+  let onAbort;
+  const aborted = new Promise((_, reject) => {
+    onAbort = () => reject(new DOMException('Cancelado', 'AbortError'));
+    if (signal.aborted) onAbort(); else signal.addEventListener('abort', onAbort, { once: true });
+  });
+  return Promise.race([aborted, promise]).finally(() => signal.removeEventListener('abort', onAbort));
+}
+
+export const throwIfAborted = (signal) => { if (signal?.aborted) throw new DOMException('Cancelado', 'AbortError'); };
+
+// ---------------------------------------------------------------- JSON sin pérdidas
+//
+// JSON.parse redondea los números que no caben en un double (identificadores de
+// 16 cifras o más). Los navegadores actuales dan al «reviver» el texto original.
+
+/**
+ * `raw`: conserva cada número tal como estaba escrito (para volver a escribir JSON).
+ * Si no, los enteros que perderían cifras se devuelven como texto.
+ */
+export function parseJson(text, { raw = false } = {}) {
+  text = text.replace(/^\uFEFF/, '');
+  if (raw && JSON.rawJSON) {
+    return JSON.parse(text, (k, v, ctx) => (typeof v === 'number' && ctx?.source && String(v) !== ctx.source ? JSON.rawJSON(ctx.source) : v));
+  }
+  if (!/\d{16}/.test(text)) return JSON.parse(text);
+  return JSON.parse(text, (k, v, ctx) => (typeof v === 'number' && !Number.isSafeInteger(v) && /^-?\d+$/.test(ctx?.source || '') ? ctx.source : v));
+}
+
+// ---------------------------------------------------------------- intervalos de páginas
+
+/** «1-3, 5, 8-» → índices desde 0, en el orden escrito. Vacío = todas. */
+export function parsePages(spec, total) {
+  const text = String(spec ?? '').trim();
+  if (!text) return Array.from({ length: total }, (_, i) => i);
+  const out = [];
+  for (const part of text.split(/[,;]/).map((s) => s.trim()).filter(Boolean)) {
+    const m = /^(\d+)?\s*(-)?\s*(\d+)?$/.exec(part);
+    if (!m || (!m[1] && !m[3])) fail(`No se entiende «${part}» en las páginas: usa por ejemplo 1-3, 5, 8-.`);
+    const from = m[1] ? Number(m[1]) : 1;
+    const to = m[3] ? Number(m[3]) : m[2] ? total : from;
+    if (from < 1 || from > total || to > total) fail(`El documento tiene ${total} páginas: «${part}» queda fuera.`);
+    if (to < from) fail(`El intervalo de páginas «${part}» está al revés.`);
+    for (let p = from; p <= to; p++) out.push(p - 1);
+  }
+  return [...new Set(out)];
+}
+
+/**
+ * Descarga con progreso, devolviendo un Blob. `sizeHint` es el tamaño aproximado
+ * sin comprimir: con gzip (GitHub Pages) Content-Length no sirve de referencia.
+ */
+export async function fetchWithProgress(url, onProgress, signal, sizeHint = 0) {
   const res = await fetch(url, { signal });
   if (!res.ok) throw new Error(`HTTP ${res.status} al descargar ${url}`);
-  const total = Number(res.headers.get('content-length')) || 0;
+  const total = res.headers.get('content-encoding') ? sizeHint : Number(res.headers.get('content-length')) || sizeHint;
   if (!res.body || !total) return res.blob();
   const reader = res.body.getReader();
   const chunks = [];
@@ -90,7 +167,7 @@ export async function fetchWithProgress(url, onProgress, signal) {
     if (done) break;
     chunks.push(value);
     got += value.length;
-    onProgress?.(got / total);
+    onProgress?.(Math.min(1, got / total));
   }
   return new Blob(chunks, { type: res.headers.get('content-type') || '' });
 }

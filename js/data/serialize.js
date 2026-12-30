@@ -1,7 +1,7 @@
 // Datos estructurados: JSON, JSON Lines, YAML, TOML, XML e INI.
 
 import { loadYaml, loadToml, loadXmlParser } from '../loaders.js';
-import { fail, textBlob, UserError } from '../util.js';
+import { fail, textBlob, parseJson, UserError } from '../util.js';
 
 const XML_OPTS = {
   ignoreAttributes: false, attributeNamePrefix: '@_', textNodeName: '#text',
@@ -10,7 +10,20 @@ const XML_OPTS = {
 
 // ---------------------------------------------------------------- INI
 
-function parseIni(text) {
+/** Subsección de `obj`, creándola si falta. Solo mira propiedades propias. */
+function child(obj, key) {
+  const cur = Object.hasOwn(obj, key) ? obj[key] : undefined;
+  if (cur && typeof cur === 'object' && !Array.isArray(cur)) return cur;
+  return put(obj, key, {});
+}
+// defineProperty y no «=»: una clave «__proto__» debe ser un dato más, no
+// modificar el prototipo de todos los objetos de la página
+function put(obj, key, value) {
+  Object.defineProperty(obj, key, { value, writable: true, enumerable: true, configurable: true });
+  return value;
+}
+
+export function parseIni(text) {
   const root = {};
   let cur = root;
   for (const raw of text.replace(/\r\n?/g, '\n').split('\n')) {
@@ -19,19 +32,21 @@ function parseIni(text) {
     const sec = /^\[(.+)\]$/.exec(line);
     if (sec) {
       cur = root;
-      for (const part of sec[1].split('.')) cur = (cur[part.trim()] ??= {});
+      for (const part of sec[1].split('.')) cur = child(cur, part.trim());
       continue;
     }
     const eq = line.indexOf('=') >= 0 ? line.indexOf('=') : line.indexOf(':');
-    if (eq < 0) { cur[line] = true; continue; }
+    if (eq < 0) { put(cur, line, true); continue; }
     const key = line.slice(0, eq).trim();
     let val = line.slice(eq + 1).trim();
     if (/^".*"$|^'.*'$/.test(val)) val = val.slice(1, -1);
-    else if (/^-?\d+(\.\d+)?$/.test(val)) val = Number(val);
+    else if (/^-?(0|[1-9]\d{0,14})(\.\d+)?$/.test(val)) val = Number(val);
     else if (/^(true|yes|on)$/i.test(val)) val = true;
     else if (/^(false|no|off)$/i.test(val)) val = false;
-    if (key.endsWith('[]')) (cur[key.slice(0, -2)] ??= []).push(val);
-    else cur[key] = val;
+    if (key.endsWith('[]')) {
+      const k = key.slice(0, -2);
+      (Object.hasOwn(cur, k) && Array.isArray(cur[k]) ? cur[k] : put(cur, k, [])).push(val);
+    } else put(cur, key, val);
   }
   return root;
 }
@@ -90,11 +105,12 @@ function xmlSafe(v) {
 
 // ---------------------------------------------------------------- API
 
-export async function parseTree(format, text) {
+/** `raw` conserva los números de un JSON tal como estaban escritos (ver parseJson). */
+export async function parseTree(format, text, { raw = false } = {}) {
   try {
     switch (format) {
-      case 'json': return JSON.parse(text.replace(/^﻿/, ''));
-      case 'jsonl': return text.split(/\r?\n/).filter((l) => l.trim()).map((l) => JSON.parse(l));
+      case 'json': return parseJson(text, { raw });
+      case 'jsonl': return text.split(/\r?\n/).filter((l) => l.trim()).map((l) => parseJson(l, { raw }));
       case 'yaml': {
         const yaml = await loadYaml();
         const docs = yaml.loadAll(text);
@@ -157,7 +173,7 @@ export function findRecords(value) {
   if (value && typeof value === 'object') {
     const entries = Object.entries(value);
     // { raiz: { item: [...] } } (típico de XML) o { datos: [...] }
-    if (entries.length === 1) return findRecords(entries[0][1]);
+    if (entries.length === 1 && entries[0][1] && typeof entries[0][1] === 'object') return findRecords(entries[0][1]);
     const arrays = entries.filter(([, v]) => Array.isArray(v));
     if (arrays.length === 1) return arrays[0][1];
     return [value];

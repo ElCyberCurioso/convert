@@ -2,8 +2,9 @@
 // SharedArrayBuffer ni cabeceras COOP/COEP, que GitHub Pages no permite).
 
 import { VENDOR, importVendor } from '../loaders.js';
-import { fail, UserError, fetchWithProgress } from '../util.js';
+import { fail, UserError, fetchWithProgress, throwIfAborted } from '../util.js';
 import { FORMATS } from '../formats.js';
+import { makeZip } from '../zip.js';
 
 export const AUDIO_IN = ['mp3', 'wav', 'ogg', 'opus', 'flac', 'm4a', 'aac', 'aiff', 'wma', 'amr', 'ac3', 'mka', 'weba', 'caf'];
 export const VIDEO_IN = ['mp4', 'webm', 'mkv', 'mov', 'avi', 'flv', 'wmv', 'mpeg', 'ts', '3gp', 'ogv', 'gif'];
@@ -13,6 +14,7 @@ const VIDEO_OUT = ['mp4', 'webm', 'mkv', 'mov', 'avi', 'flv', 'wmv', 'mpeg', 'ts
 // ---------------------------------------------------------------- instancia
 
 let ffPromise = null;
+const CORE_SIZE = 32_232_419; // tamaño del .wasm sin comprimir, para el progreso
 
 async function getFFmpeg(ctx) {
   if (!ffPromise) {
@@ -21,7 +23,7 @@ async function getFFmpeg(ctx) {
       const ff = new FFmpeg();
       // El .wasm se descarga con progreso; el navegador lo guarda en caché
       const wasm = await fetchWithProgress(VENDOR + 'ffmpeg-core/ffmpeg-core.wasm',
-        (p) => ctx.progress(p, 'Descargando ffmpeg (32 MB, solo la primera vez)…'), ctx.signal);
+        (p) => ctx.progress(p, 'Descargando ffmpeg (solo la primera vez)…'), ctx.signal, CORE_SIZE);
       const wasmURL = URL.createObjectURL(new Blob([wasm], { type: 'application/wasm' }));
       ctx.progress(null, 'Iniciando ffmpeg…');
       try {
@@ -39,12 +41,15 @@ function resetFFmpeg() {
   p?.then((ff) => ff.terminate()).catch(() => {});
 }
 
-const parseTime = (s) => {
-  if (s == null || s === '') return null;
-  const parts = String(s).trim().replace(',', '.').split(':').map(Number);
-  if (parts.some((n) => Number.isNaN(n))) return null;
-  return parts.reduce((acc, n) => acc * 60 + n, 0);
-};
+const parseTime = (s) => String(s).trim().replace(',', '.').split(':').reduce((acc, n) => acc * 60 + Number(n), 0);
+
+/** Lee un tiempo de recorte escrito por el usuario (null si está vacío). */
+export function trimTime(value) {
+  const s = String(value ?? '').trim();
+  if (!s) return null;
+  if (!/^\d+(:\d{1,2}){0,2}([.,]\d+)?$/.test(s)) fail(`El tiempo de recorte «${s}» no es válido: usa h:mm:ss o segundos.`);
+  return parseTime(s);
+}
 
 /**
  * Ejecuta ffmpeg. `inputs`: [[nombre, Uint8Array | File]]; los File se montan
@@ -77,7 +82,7 @@ export async function runFFmpeg({ inputs, args, outputs, duration }, ctx) {
     for (const [name, data] of inputs) if (!(data instanceof Blob)) await ff.writeFile(name, data.slice());
     ctx.progress(total ? 0 : null, 'Convirtiendo…');
     const code = await ff.exec(args);
-    if (ctx.signal?.aborted) throw new DOMException('Cancelado', 'AbortError');
+    throwIfAborted(ctx.signal);
     if (code !== 0) {
       const tail = log.filter((l) => /error|invalid|not|unsupported|could|failed/i.test(l)).slice(-3).join(' · ');
       throw new UserError(`ffmpeg terminó con error${tail ? `: ${tail}` : ''}`);
@@ -91,6 +96,13 @@ export async function runFFmpeg({ inputs, args, outputs, duration }, ctx) {
     const res = [];
     for (const name of outputs) res.push(await ff.readFile(name));
     return res;
+  } catch (e) {
+    throwIfAborted(ctx.signal);
+    if (e instanceof UserError) throw e;
+    // Un fallo de WebAssembly (memoria agotada…) deja la instancia inservible: se
+    // descarta para que la siguiente conversión empiece con una limpia
+    resetFFmpeg();
+    throw new UserError(`ffmpeg no pudo procesar el archivo (${e?.message || e}).`);
   } finally {
     ff.off('log', onLog);
     ctx.signal?.removeEventListener('abort', onAbort);
@@ -131,6 +143,9 @@ async function probe(path, ctx) {
 
 const crf264 = (q) => String(Math.round(18 + (1 - q) * 22)); // 18 (máx.) … 40
 const crfVpx = (q) => String(Math.round(10 + (1 - q) * 40)); // 10 … 50
+// El núcleo wasm tiene poca pila: con la complejidad por defecto (10), y desde 5,
+// libopus la desborda («memory access out of bounds»). Hasta 4 es estable.
+const LIBOPUS = ['-c:a', 'libopus', '-compression_level', '4'];
 const qscale = (q) => String(Math.round(2 + (1 - q) * 12)); // 2 … 14
 
 function scaleFilter(opts, info) {
@@ -142,13 +157,13 @@ function scaleFilter(opts, info) {
 function audioArgs(to, o) {
   const ab = `${o.audioBitrate || 192}k`;
   const common = [];
-  if (o.channels === '1') common.push('-ac', '1');
+  if (o.channels === '1' || o.channels === '2') common.push('-ac', o.channels);
   if (o.sampleRate && o.sampleRate !== 'orig') common.push('-ar', String(o.sampleRate));
   switch (to) {
     case 'mp3': return ['-c:a', 'libmp3lame', '-b:a', ab, ...common];
     case 'wav': return ['-c:a', 'pcm_s16le', ...common];
     case 'ogg': return ['-c:a', 'libvorbis', '-b:a', ab, ...common];
-    case 'opus': return ['-c:a', 'libopus', '-b:a', ab, ...common];
+    case 'opus': return [...LIBOPUS, '-b:a', ab, ...common];
     case 'flac': return ['-c:a', 'flac', ...common];
     case 'm4a': return ['-c:a', 'aac', '-b:a', ab, '-movflags', '+faststart', ...common];
     case 'aac': return ['-c:a', 'aac', '-b:a', ab, '-f', 'adts', ...common];
@@ -177,7 +192,7 @@ function videoArgs(to, o, info) {
     case '3gp': return [...x264, '-profile:v', 'baseline', ...withVf([even]),
       ...(info.audio ? ['-c:a', 'aac', '-b:a', '96k', '-ac', '2', '-ar', '44100'] : ['-an'])];
     case 'webm': return ['-c:v', 'libvpx', '-deadline', 'realtime', '-cpu-used', '8', '-crf', crfVpx(q), '-b:v', '4M',
-      ...withVf(), ...(info.audio ? ['-c:a', 'libopus', '-b:a', ab] : ['-an'])];
+      ...withVf(), ...(info.audio ? [...LIBOPUS, '-b:a', ab] : ['-an'])];
     case 'avi': return ['-c:v', 'mpeg4', '-vtag', 'xvid', '-q:v', qscale(q), ...withVf([even]),
       ...(info.audio ? ['-c:a', 'libmp3lame', '-b:a', ab] : ['-an'])];
     case 'wmv': return ['-c:v', 'wmv2', '-q:v', qscale(q), ...withVf([even]), ...(info.audio ? ['-c:a', 'wmav2', '-b:a', ab] : ['-an'])];
@@ -208,6 +223,19 @@ function videoArgs(to, o, info) {
   }
 }
 
+// Códecs de audio que cada formato de solo audio puede contener sin recodificar
+const COPY_AUDIO = { mp3: ['mp3'], aac: ['aac'], m4a: ['aac', 'alac'], ogg: ['vorbis'], opus: ['opus'], flac: ['flac'], ac3: ['ac3'], wma: ['wmav1', 'wmav2'] };
+const COPY_VIDEO = ['mp4', 'mkv', 'mov', 'ts', 'flv', 'avi', 'webm', '3gp'];
+const FASTSTART = ['mp4', 'mov', 'm4a'];
+
+/** Argumentos para copiar las pistas tal cual, o null si no procede. */
+function copyArgs(to, o, info) {
+  const fast = FASTSTART.includes(to) ? ['-movflags', '+faststart'] : [];
+  if (COPY_VIDEO.includes(to)) return ['-c', 'copy', ...fast];
+  const untouched = (o.channels || 'orig') === 'orig' && (o.sampleRate || 'orig') === 'orig';
+  return untouched && COPY_AUDIO[to]?.includes(info.acodec) ? ['-vn', '-c:a', 'copy', ...fast] : null;
+}
+
 // ---------------------------------------------------------------- ejecución
 
 async function convertMedia(input, to, ctx) {
@@ -221,18 +249,21 @@ async function convertMedia(input, to, ctx) {
   await ff.mount('WORKERFS', { files: [new File([input.file], inName)] }, '/in');
   let info;
   try { info = await probe(inPath, ctx); } finally { await ff.unmount('/in').catch(() => {}); }
+  throwIfAborted(ctx.signal);
 
   const isAudioOut = AUDIO_OUT.includes(to);
   if (!isAudioOut && !info.video) fail('El archivo no contiene pista de vídeo.');
   if (isAudioOut && !info.audio) fail('El archivo no contiene pista de audio.');
 
-  const start = parseTime(o.trimStart);
-  const end = parseTime(o.trimEnd);
+  const start = trimTime(o.trimStart);
+  const end = trimTime(o.trimEnd);
+  if (end !== null && end <= (start || 0)) fail('El final del recorte debe ser posterior al inicio.');
+  if (start && info.duration && start >= info.duration) fail(`El recorte empieza después del final: el archivo dura ${info.duration.toFixed(1).replace('.', ',')} s.`);
   const pre = [];
   const post = [];
   if (start) pre.push('-ss', String(start));
-  if (end && end > (start || 0)) post.push('-t', String(end - (start || 0)));
-  const duration = (end || info.duration || 0) - (start || 0);
+  if (end) post.push('-t', String(end - (start || 0)));
+  const duration = Math.max(0, (end && info.duration ? Math.min(end, info.duration) : end || info.duration || 0) - (start || 0));
 
   const ext = FORMATS[to].ext;
   if (to === 'frames') {
@@ -245,18 +276,16 @@ async function convertMedia(input, to, ctx) {
     }, ctx);
     if (!frames.length) fail('No se extrajo ningún fotograma.');
     ctx.progress(null, 'Empaquetando fotogramas…');
-    const { zipSync } = await (await import('../loaders.js')).loadFflate();
-    const entries = Object.fromEntries(frames.map((f, i) => [`${input.base}_${String(i + 1).padStart(5, '0')}.png`, [f.data, { level: 0 }]]));
-    return { name: `${input.base}-fotogramas.zip`, blob: new Blob([zipSync(entries)], { type: 'application/zip' }) };
+    const files = frames.map((f, i) => ({ name: `${input.base}_${String(i + 1).padStart(5, '0')}.png`, blob: new Blob([f.data]) }));
+    return { name: `${input.base}-fotogramas.zip`, blob: await makeZip(files) };
   }
 
   const outName = `output.${ext}`;
   const codecArgs = isAudioOut ? ['-vn', ...audioArgs(to, o)] : videoArgs(to, o, info);
   const attempts = [];
   // Copia directa de pistas cuando se pide y el contenedor lo admite
-  if (o.copyStreams && ['mp4', 'mkv', 'mov', 'ts', 'flv', 'avi', 'webm', '3gp', 'mka', 'm4a'].includes(to) && !start && !end) {
-    attempts.push(['-c', 'copy', ...(to === 'mp4' || to === 'mov' ? ['-movflags', '+faststart'] : [])]);
-  }
+  const copy = o.copyStreams && !start && !end && copyArgs(to, o, info);
+  if (copy) attempts.push(copy);
   attempts.push(codecArgs);
 
   let lastErr;

@@ -50,7 +50,8 @@ export async function writeMarkdown(hub, base) {
     images[name] = d.bytes;
     img.setAttribute('src', name);
   }
-  const md = td.turndown(body).replace(/\n{3,}/g, '\n\n').trim() + '\n';
+  const md = td.turndown(body).replace(/\n{3,}/g, '\n\n')
+    .replace(/^(\s*(?:-|\d+\.)\s+)([☑☐])\s*/gm, (m, mark, box) => `${mark}[${box === '☑' ? 'x' : ' '}] `).trim() + '\n';
   if (!n) return textBlob(md, 'text/markdown');
   const { zipSync, strToU8 } = await loadFflate();
   const zip = zipSync({ [`${base}.md`]: strToU8(md), ...images });

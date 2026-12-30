@@ -1,9 +1,14 @@
 // Definición de los ajustes de conversión. Cada ruta declara qué claves usa
 // (route.options) y aquí se describe cómo se muestran. `when(to)` limita un
-// ajuste a ciertos formatos de destino.
+// ajuste a ciertos formatos de destino. Los `volatile` son propios de un archivo
+// (recortes, contraseñas…) y nunca se guardan entre visitas: recordar un recorte
+// estropearía en silencio la siguiente conversión.
+
+import { fmt } from './formats.js';
 
 const LOSSY_IMG = ['jpg', 'webp', 'avif'];
 const VIDEO = ['mp4', 'webm', 'mkv', 'mov', 'avi', 'flv', 'wmv', 'mpeg', 'ts', '3gp', 'ogv', 'webp-anim'];
+const NO_COPY = ['gif', 'webp-anim', 'thumb', 'frames', 'wav', 'aiff'];
 const AUDIO_LOSSY = ['mp3', 'ogg', 'opus', 'm4a', 'aac', 'wma', 'ac3'];
 
 export const OPTION_DEFS = {
@@ -35,6 +40,10 @@ export const OPTION_DEFS = {
     label: 'Orientación', type: 'select', def: 'auto', when: (to) => to === 'pdf',
     choices: [['auto', 'Automática'], ['portrait', 'Vertical'], ['landscape', 'Horizontal']],
   },
+  pages: {
+    label: 'Páginas', type: 'text', def: '', placeholder: 'Todas', hint: 'Por ejemplo: 1-3, 5, 8-',
+    volatile: true, when: (to, from) => from === 'pdf',
+  },
   dpi: { label: 'Resolución', type: 'select', def: '150', choices: [['72', '72 ppp'], ['96', '96 ppp'], ['150', '150 ppp'], ['200', '200 ppp'], ['300', '300 ppp (impresión)']] },
   audioBitrate: {
     label: 'Bitrate de audio', type: 'select', def: '192', when: (to) => AUDIO_LOSSY.includes(to) || VIDEO.includes(to),
@@ -50,12 +59,12 @@ export const OPTION_DEFS = {
   gifFps: { group: 'gif', label: 'Fotogramas por segundo', type: 'select', def: '12', when: (to) => to === 'gif' || to === 'webp-anim', choices: [['5', '5'], ['8', '8'], ['10', '10'], ['12', '12'], ['15', '15'], ['20', '20'], ['25', '25']] },
   gifWidth: { group: 'gif', label: 'Ancho del GIF', type: 'select', def: '480', when: (to) => to === 'gif' || to === 'webp-anim', choices: [['240', '240 px'], ['320', '320 px'], ['480', '480 px'], ['640', '640 px'], ['800', '800 px'], ['0', 'Original']] },
   frameEvery: { group: 'frames', label: 'Un fotograma cada (s)', type: 'number', def: '1', min: 0.04, step: 0.5, when: (to) => to === 'frames' },
-  trimStart: { group: 'trim', label: 'Recortar desde', type: 'text', def: '', placeholder: '0:00', hint: 'Formato h:mm:ss o segundos.' },
-  trimEnd: { group: 'trim', label: 'Recortar hasta', type: 'text', def: '', placeholder: 'final' },
-  copyStreams: { label: 'Copiar pistas sin recodificar (rápido, si el contenedor lo admite)', type: 'check', def: false },
+  trimStart: { group: 'trim', label: 'Recortar desde', type: 'text', def: '', placeholder: '0:00', hint: 'Formato h:mm:ss o segundos.', volatile: true },
+  trimEnd: { group: 'trim', label: 'Recortar hasta', type: 'text', def: '', placeholder: 'final', volatile: true },
+  copyStreams: { label: 'Copiar pistas sin recodificar (rápido, si el contenedor lo admite)', type: 'check', def: false, when: (to) => !NO_COPY.includes(to) },
   csvSafe: { label: 'Neutralizar fórmulas al exportar CSV (evita CSV injection)', type: 'check', def: false, when: (to) => ['csv', 'csv-excel', 'tsv'].includes(to) },
-  password: { label: 'Contraseña del comprimido', type: 'password', def: '', placeholder: 'Solo si está cifrado' },
-  subShift: { label: 'Desplazar tiempos (s)', type: 'number', def: '0', step: 0.1, hint: 'Negativo adelanta, positivo retrasa.' },
+  password: { label: 'Contraseña del archivo', type: 'password', def: '', placeholder: 'Solo si está cifrado', volatile: true, when: (to, from) => from === 'pdf' || fmt(from).cat === 'archive' },
+  subShift: { label: 'Desplazar tiempos (s)', type: 'number', def: '0', step: 0.1, hint: 'Negativo adelanta, positivo retrasa.', volatile: true },
 };
 
 // Claves de grupo que usan las rutas -> claves reales
@@ -66,6 +75,9 @@ export function relevantOptions(routeOptions, to, from) {
   const keys = routeOptions.flatMap((k) => GROUPS[k] || [k]);
   return keys.filter((k) => OPTION_DEFS[k] && (!OPTION_DEFS[k].when || OPTION_DEFS[k].when(to, from)));
 }
+
+/** Ajustes que se pueden recordar: sin los propios de un archivo concreto. */
+export const persistable = (opts) => Object.fromEntries(Object.entries(opts).filter(([k]) => OPTION_DEFS[k] && !OPTION_DEFS[k].volatile));
 
 export function defaults() {
   return Object.fromEntries(Object.entries(OPTION_DEFS).map(([k, d]) => [k, d.def]));

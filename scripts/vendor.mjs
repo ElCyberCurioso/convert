@@ -32,6 +32,16 @@ const avifSingleThread = (src) => src.replace(
   'const threads = async () => false;',
 );
 
+// exec() y ffprobe() terminan lanzando una excepción desde C (exit) y el puntero de
+// pila de WebAssembly no vuelve a su sitio: cada ejecución pierde un poco y, tras unas
+// cuantas conversiones, ffmpeg muere con «memory access out of bounds». Se restaura aquí.
+const ffmpegStack = (src) => {
+  const out = src.replace(/try\{Module\["_(ffmpeg|ffprobe)"\]\(args\.length,stringsToPtr\(args\)\)\}catch\(e\)\{if\(!e\.message\.startsWith\("Aborted"\)\)\{throw e\}\}/g,
+    (m) => `const sp=stackSave();${m}finally{stackRestore(sp)}`);
+  if (out.split('finally{stackRestore(sp)}').length !== 3) throw new Error('El núcleo de ffmpeg ha cambiado: revisa el parche de la pila (ffmpegStack).');
+  return out;
+};
+
 // fontkit importa «pako» (nombre de paquete): se sustituye por fflate local
 const fontkitPako = (src) => src.replace(
   /import (\w+) ?from ?["']pako["'];?/,
@@ -43,7 +53,7 @@ const FILES = [
   // ffmpeg.wasm: clase, utilidades y núcleo (~32 MB, solo se descarga al usarlo)
   ['@ffmpeg/ffmpeg/dist/esm', 'ffmpeg'],
   ['@ffmpeg/util/dist/esm', 'ffmpeg-util'],
-  ['@ffmpeg/core/dist/esm/ffmpeg-core.js', 'ffmpeg-core/ffmpeg-core.js'],
+  ['@ffmpeg/core/dist/esm/ffmpeg-core.js', 'ffmpeg-core/ffmpeg-core.js', ffmpegStack],
   ['@ffmpeg/core/dist/esm/ffmpeg-core.wasm', 'ffmpeg-core/ffmpeg-core.wasm'],
   // PDF
   ['pdfjs-dist/build/pdf.min.mjs', 'pdfjs/pdf.min.mjs'],
@@ -131,6 +141,14 @@ for (const [from, to, transform] of FILES) {
     cpSync(src, dst, { recursive: true, filter: (p) => !/\.(d\.ts|d\.cts|d\.mts|map)$/.test(p) });
   }
   total += size(dst);
+}
+
+// Licencias: MIT, BSD, Apache… exigen acompañar las copias con su texto
+const { devDependencies } = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
+mkdirSync(join(out, 'licenses'), { recursive: true });
+for (const name of Object.keys(devDependencies)) {
+  const file = readdirSync(join(nm, name)).find((f) => /^licen[sc]e(\.(md|txt))?$/i.test(f));
+  if (file) cpSync(join(nm, name, file), join(out, 'licenses', `${name.replace(/^@/, '').replace('/', '-')}.txt`));
 }
 
 // Quita las referencias a source maps (no se copian) para no generar 404

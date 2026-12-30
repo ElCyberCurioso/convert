@@ -11,7 +11,9 @@ async function instance() {
   const log = [];
   const sz = await SevenZip({ print: (s) => log.push(s), printErr: (s) => log.push(s) });
   const run = (args) => {
-    const code = sz.callMain(['-bd', '-bso0', '-bsp0', '-y', ...args]);
+    let code;
+    // Los errores graves salen como excepciones de C++, que en JS son solo un número
+    try { code = sz.callMain(['-bd', '-bso0', '-bsp0', '-y', ...args]); } catch (e) { code = typeof e === 'number' ? 2 : String(e?.message || e); }
     if (code) throw new Error(log.filter((l) => l.trim()).slice(-4).join(' ') || `código ${code}`);
   };
   return { sz, FS: sz.FS, run };

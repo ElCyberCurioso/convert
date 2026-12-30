@@ -2,7 +2,8 @@
 // BZ2, XZ, ISO, CAB) y escritura con fflate (ZIP) o libarchive (7Z, TAR.*).
 
 import { loadLibarchive, loadFflate, loadBz2, loadXz } from '../loaders.js';
-import { fail, UserError } from '../util.js';
+import { makeZip } from '../zip.js';
+import { fail, safePath, uniqueNamer, UserError } from '../util.js';
 
 export const ARCH_IN = ['zip', '7z', 'rar', 'tar', 'tgz', 'tbz2', 'txz', 'gz', 'bz2', 'xz', 'iso', 'cab'];
 const ARCH_OUT = ['zip', '7z', 'tar', 'tgz', 'tbz2', 'txz', 'unpack'];
@@ -21,8 +22,13 @@ async function decompressStream(input) {
   }
 }
 
-/** Extrae un comprimido a [{ path, file }]. */
+/** Extrae un comprimido a [{ path, file }], con rutas que no salen de su carpeta. */
 export async function extract(input, ctx) {
+  const unique = uniqueNamer(false);
+  return (await extractRaw(input, ctx)).map((f) => ({ ...f, path: unique(safePath(f.path)) }));
+}
+
+async function extractRaw(input, ctx) {
   const opts = ctx.opts || {};
   // Compresión de un único archivo (no .tar.*): se descomprime directamente
   if (['gz', 'bz2', 'xz'].includes(input.format)) {
@@ -62,6 +68,12 @@ async function extractLibarchive(file, opts, ctx) {
   ctx.progress?.(null, 'Abriendo comprimido…');
   let archive;
   try { archive = await Archive.open(file); } catch (e) { throw new UserError(`No se pudo abrir el comprimido: ${e.message || e}`); }
+  try { return await readEntries(archive, opts, ctx); } finally {
+    await archive.close(); // termina su Worker, que si no queda vivo con todo el archivo en memoria
+  }
+}
+
+async function readEntries(archive, opts, ctx) {
   let encrypted = null;
   try { encrypted = await archive.hasEncryptedData(); } catch { /* indeterminado */ }
   if (encrypted && !opts.password) fail('El comprimido está protegido con contraseña: escríbela en los ajustes.');
@@ -80,7 +92,8 @@ async function extractLibarchive(file, opts, ctx) {
   const list = (await archive.getFilesArray())
     .filter((e) => e.file instanceof Blob)
     .map((e) => ({ path: `${e.path}${e.file.name}`.replace(/^\/+/, ''), file: e.file }));
-  if (!list.length) fail('El comprimido está vacío o no se reconoce su formato.');
+  // Con los nombres cifrados y una contraseña errónea, libarchive da una lista vacía
+  if (!list.length) fail(encrypted ? 'Contraseña incorrecta.' : 'El comprimido está vacío o no se reconoce su formato.');
   if (list.length > MAX_ENTRIES) fail(`Demasiados archivos (${list.length}).`);
   return list;
 }
@@ -108,24 +121,14 @@ async function extract7zip(file, opts, ctx) {
 async function writeWith7zip(files, to, ctx, base) {
   ctx.progress?.(null, 'Comprimiendo con 7-Zip…');
   const payload = [];
-  for (const f of files) payload.push({ path: f.path.replace(/^\/+/, ''), bytes: await f.file.arrayBuffer() });
+  for (const f of files) payload.push({ path: f.path, bytes: await f.file.arrayBuffer() });
   const { out } = await sevenZipWorker({ op: 'create', files: payload, format: to, base: base.replace(/[\\/:*?"<>|]/g, '_') || 'archivo' }, payload.map((p) => p.bytes), ctx);
   if (!out?.length) fail('7-Zip no generó el archivo.');
-  return new Blob([out], { type: 'application/octet-stream' });
+  return new Blob([out]);
 }
 
 async function writeArchive(files, to, ctx, base = 'archivo') {
-  if (to === 'zip') {
-    const { zipSync } = await loadFflate();
-    const entries = {};
-    for (const f of files) {
-      const data = new Uint8Array(await f.file.arrayBuffer());
-      // ya comprimidos: se guardan sin recomprimir
-      const stored = /\.(zip|gz|7z|rar|xz|bz2|jpe?g|png|gif|webp|avif|mp[34]|m4a|mkv|webm|mov|docx|xlsx|pptx|odt|ods|epub|woff2?)$/i.test(f.path);
-      entries[f.path] = [data, { level: stored ? 0 : 6 }];
-    }
-    return new Blob([zipSync(entries)], { type: 'application/zip' });
-  }
+  if (to === 'zip') return makeZip(files.map((f) => ({ name: f.path, blob: f.file })), { fold: false });
   if (['7z', 'tar', 'tgz', 'tbz2', 'txz'].includes(to)) return writeWith7zip(files, to, ctx, base);
   return fail(`Salida no soportada: ${to}`);
 }
@@ -147,5 +150,3 @@ export default {
     },
   ],
 };
-
-export { writeArchive };

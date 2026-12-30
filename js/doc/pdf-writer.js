@@ -53,10 +53,19 @@ export async function writePdf(hub, opts = {}) {
     charset[k] = new Set(F[k].getCharacterSet());
   }
   const font = (k) => F[k] || F.r;
+  // Medir texto es lo más lento de maquetar y las palabras se repiten: se recuerda su ancho
+  const measured = new Map();
+  const widthOf = (text, k, size) => {
+    const id = `${F[k] ? k : 'r'}${text}`;
+    let w = measured.get(id);
+    if (w === undefined) measured.set(id, (w = font(k).widthOfTextAtSize(text, 1)));
+    return w * size;
+  };
   const clean = (text, k) => {
     const set = charset[k] || charset.r;
     let out = '';
-    for (const ch of text) out += set.has(ch.codePointAt(0)) ? ch : (ch === ' ' ? ' ' : '?');
+    // Sin caracteres de control de formato (espacios de ancho cero, selectores de emoji…)
+    for (const ch of text.replace(/[\u00ad\u200b-\u200f\u2028-\u202e\u2060-\u2064\ufe00-\ufe0f\ufeff]/g, '')) out += set.has(ch.codePointAt(0)) ? ch : (ch === ' ' ? ' ' : '?');
     return out;
   };
 
@@ -120,14 +129,13 @@ export async function writePdf(hub, opts = {}) {
     for (const r of runs) {
       if (r.br) { push(); continue; }
       const key = keyOf(r, base);
-      const f = font(key);
       const sz = r.sup || r.sub ? size * 0.7 : size;
       const st = { key, size: sz, color: r.href ? C.link : color, href: r.href, u: !!(r.u || r.href), s: !!r.s, rise: r.sup ? size * 0.33 : r.sub ? -size * 0.15 : 0 };
       const text = clean(r.text.replace(/\t/g, '    '), key);
       for (let tok of text.split(/( +)/)) {
         if (!tok) continue;
-        if (tok[0] === ' ') { if (line.length) space = { ...st, text: tok, w: f.widthOfTextAtSize(tok, sz) }; continue; }
-        let w = f.widthOfTextAtSize(tok, sz);
+        if (tok[0] === ' ') { if (line.length) space = { ...st, text: tok, w: widthOf(tok, key, sz) }; continue; }
+        let w = widthOf(tok, key, sz);
         const sw = space ? space.w : 0;
         if (line.length && lw + sw + w > width) push();
         else if (space) { line.push(space); lw += sw; }
@@ -136,7 +144,7 @@ export async function writePdf(hub, opts = {}) {
           // palabra más larga que la línea: se corta por caracteres
           let chunk = '', cw = 0;
           for (const ch of tok) {
-            const chw = f.widthOfTextAtSize(ch, sz);
+            const chw = widthOf(ch, key, sz);
             if (cw + chw > width - lw && chunk) { line.push({ ...st, text: chunk, w: cw }); lw += cw; push(); chunk = ''; cw = 0; }
             chunk += ch; cw += chw;
           }
@@ -191,9 +199,8 @@ export async function writePdf(hub, opts = {}) {
     for (const r of b.rows) {
       r.forEach((c, i) => {
         const k = c.header ? 'b' : 'r';
-        const f = font(k);
-        for (const l of runsText(c.runs).split('\n')) natural[i] = Math.max(natural[i], Math.min(width * 0.6, f.widthOfTextAtSize(clean(l, k), fs) + 2 * pad));
-        for (const wd of runsText(c.runs).split(/\s+/)) minw[i] = Math.max(minw[i], Math.min(width / 3, f.widthOfTextAtSize(clean(wd, k), fs) + 2 * pad));
+        for (const l of runsText(c.runs).split('\n')) natural[i] = Math.max(natural[i], Math.min(width * 0.6, widthOf(clean(l, k), k, fs) + 2 * pad));
+        for (const wd of runsText(c.runs).split(/\s+/)) minw[i] = Math.max(minw[i], Math.min(width / 3, widthOf(clean(wd, k), k, fs) + 2 * pad));
       });
     }
     const total = natural.reduce((a, v) => a + v, 0);
@@ -207,25 +214,38 @@ export async function writePdf(hub, opts = {}) {
       widths = rest > 0 ? base.map((bw, i) => bw + (se ? (extra[i] / se) * rest : rest / cols)) : new Array(cols).fill(width / cols);
     }
     const headerRows = [];
+    let headerH = 0;
     for (const r of b.rows) { if (r.length && r.every((c) => c.header)) headerRows.push(r); else break; }
 
     const drawRow = (r, isRepeat) => {
       const cells = Array.from({ length: cols }, (_, i) => r[i] || { runs: [] });
       const ls = cells.map((c, i) => layout(c.runs, { size: fs, width: widths[i] - 2 * pad, base: c.header ? { b: true } : {} }));
       const lh = fs * 1.35;
-      const rowH = Math.max(...ls.map((l) => l.length)) * lh + 2 * pad;
-      if (y - rowH < M && !atTop()) {
+      const total = Math.max(...ls.map((l) => l.length));
+      const isHeader = headerRows.includes(r);
+      if (isHeader && !isRepeat) headerH += total * lh + 2 * pad;
+      const room = () => Math.floor((y - M - 2 * pad + 0.01) / lh); // líneas que caben
+      const nextPage = () => {
         newPage();
-        if (!isRepeat && headerRows.length && !headerRows.includes(r)) headerRows.forEach((h) => drawRow(h, true));
+        if (!isHeader && headerH < (PH - 2 * M) / 3) headerRows.forEach((h) => drawRow(h, true));
+      };
+      // La fila pasa entera a otra página si cabe en ella; si es más alta, se reparte
+      const fitsInPage = total * lh + 2 * pad <= PH - 2 * M;
+      if (room() < total && !atTop() && (fitsInPage || room() < 3)) nextPage();
+      for (let from = 0; from < total;) {
+        const n = Math.max(1, Math.min(total - from, room()));
+        const rowH = n * lh + 2 * pad;
+        let cx = x;
+        cells.forEach((c, i) => {
+          page.drawRectangle({ x: cx, y: y - rowH, width: widths[i], height: rowH, color: c.header ? C.thBg : undefined, borderColor: C.border, borderWidth: 0.5 });
+          let ty = y - pad;
+          for (const ln of ls[i].slice(from, from + n)) { drawLine(ln, cx + pad, ty - lh + (lh - 1.17 * fs) / 2 + 0.24 * fs); ty -= lh; }
+          cx += widths[i];
+        });
+        y -= rowH;
+        from += n;
+        if (from < total) nextPage();
       }
-      let cx = x;
-      cells.forEach((c, i) => {
-        page.drawRectangle({ x: cx, y: y - rowH, width: widths[i], height: rowH, color: c.header ? C.thBg : undefined, borderColor: C.border, borderWidth: 0.5 });
-        let ty = y - pad;
-        for (const ln of ls[i]) { drawLine(ln, cx + pad, ty - lh + (lh - 1.17 * fs) / 2 + 0.24 * fs); ty -= lh; }
-        cx += widths[i];
-      });
-      y -= rowH;
     };
     for (const r of b.rows) drawRow(r, false);
     y -= 10;

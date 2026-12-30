@@ -3,8 +3,9 @@
 // y pdf-lib (PDF).
 
 import { loadUTIF, loadHeic, loadPsd, loadGifenc, loadPdfLib, loadAvif, loadImageTracer } from '../loaders.js';
-import { canvasToBlob, fail, UserError } from '../util.js';
+import { canvasToBlob, fail, UserError, throwIfAborted } from '../util.js';
 import { FORMATS } from '../formats.js';
+import { loadPdfForEditing } from '../doc/pdf-edit.js';
 
 export const IMAGE_IN = ['png', 'jpg', 'webp', 'avif', 'gif', 'bmp', 'ico', 'tiff', 'svg', 'heic', 'psd'];
 const IMAGE_OUT = ['png', 'jpg', 'webp', 'avif', 'gif', 'bmp', 'ico', 'tiff', 'svg', 'pdf'];
@@ -47,6 +48,7 @@ export function targetSize(w, h, opts = {}) {
   return [tw, th];
 }
 
+/** Dibuja ya redimensionado y libera el mapa de bits de origen, si lo es. */
 function drawScaled(source, sw, sh, opts) {
   const [w, h] = targetSize(sw, sh, opts);
   const c = newCanvas(w, h);
@@ -54,6 +56,7 @@ function drawScaled(source, sw, sh, opts) {
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
   ctx.drawImage(source, 0, 0, w, h);
+  source.close?.();
   return c;
 }
 
@@ -79,7 +82,9 @@ async function svgToCanvas(text, opts) {
   svg.setAttribute('width', tw);
   svg.setAttribute('height', th);
   if (vb.length !== 4) svg.setAttribute('viewBox', `0 0 ${w} ${h}`);
-  svg.setAttribute('preserveAspectRatio', 'none');
+  // Si la proporción es la misma, «none» evita un borde de medio píxel por el
+  // redondeo; si no lo es, se respeta el encuadre que define el propio SVG
+  if (vb.length !== 4 || Math.abs((vb[2] / vb[3]) / (w / h) - 1) < 0.01) svg.setAttribute('preserveAspectRatio', 'none');
   const blob = new Blob([new XMLSerializer().serializeToString(svg)], { type: 'image/svg+xml' });
   const url = URL.createObjectURL(blob);
   try {
@@ -90,22 +95,35 @@ async function svgToCanvas(text, opts) {
   } finally { URL.revokeObjectURL(url); }
 }
 
-/** Decodifica cualquier imagen soportada a un canvas ya redimensionado. */
-export async function decodeToCanvas(input, opts = {}) {
-  const f = input.format;
-  if (f === 'svg') return svgToCanvas(await input.text(), opts);
-  if (f === 'tiff') {
-    const UTIF = await loadUTIF();
-    const buf = (await input.bytes()).slice().buffer;
-    const ifds = UTIF.decode(buf);
-    const page = ifds.find((i) => i.t256 && i.t257) || ifds[0];
-    if (!page) fail('El TIFF no contiene imágenes.');
+/** Páginas de un TIFF (los escaneos suelen traer varias), sin las miniaturas incrustadas. */
+async function* tiffPages(input, opts) {
+  const UTIF = await loadUTIF();
+  const buf = (await input.bytes()).slice().buffer;
+  const ifds = UTIF.decode(buf);
+  const images = ifds.filter((i) => i.t256 && i.t257);
+  const full = images.filter((i) => !(i.t254?.[0] & 1));
+  const pages = full.length ? full : images;
+  if (!pages.length) fail('El TIFF no contiene imágenes.');
+  for (const page of pages) {
     UTIF.decodeImage(buf, page, ifds);
     const rgba = UTIF.toRGBA8(page);
     const c = newCanvas(page.width, page.height);
     c.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(rgba.buffer, rgba.byteOffset, page.width * page.height * 4), page.width, page.height), 0, 0);
-    return drawScaled(c, c.width, c.height, opts);
+    page.data = null;
+    yield drawScaled(c, c.width, c.height, opts);
   }
+}
+
+/** Todas las imágenes de un archivo como canvas (una, salvo en TIFF de varias páginas). */
+async function* decodePages(input, opts) {
+  if (input.format === 'tiff') yield* tiffPages(input, opts);
+  else yield await decodeToCanvas(input, opts);
+}
+
+/** Decodifica cualquier imagen soportada (salvo TIFF) a un canvas ya redimensionado. */
+async function decodeToCanvas(input, opts = {}) {
+  const f = input.format;
+  if (f === 'svg') return svgToCanvas(await input.text(), opts);
   if (f === 'heic') {
     const { heicTo } = await loadHeic();
     const bmp = await heicTo({ blob: input.file, type: 'bitmap' });
@@ -181,8 +199,9 @@ function encodeBMP(canvas) {
 async function encodeICO(canvas, opts) {
   const wanted = (opts.icoSizes || '16,24,32,48,64,128,256').split(',').map(Number);
   const side = Math.max(canvas.width, canvas.height);
+  // Nunca se amplía, salvo que solo se haya pedido un tamaño mayor que la imagen
   const sizes = wanted.filter((s) => s <= Math.max(side, 16));
-  if (!sizes.length) sizes.push(16);
+  if (!sizes.length) sizes.push(Math.min(...wanted));
   const pngs = [];
   for (const s of sizes) {
     const c = newCanvas(s, s);
@@ -324,10 +343,35 @@ async function addImagePage(pdf, { canvas, jpegBytes }, opts) {
   pdf.addPage([pw, ph]).drawImage(image, { x: (pw - w) / 2, y: (ph - h) / 2, width: w, height: h });
 }
 
-async function imageSource(input, opts) {
-  // Un JPG sin redimensionar se incrusta tal cual: sin pérdida adicional
-  if (input.format === 'jpg' && (opts.resize || 'orig') === 'orig') return { jpegBytes: await input.bytes() };
-  return { canvas: await decodeToCanvas(input, opts) };
+/** Orientación EXIF de un JPEG (1 = sin girar). */
+export function jpegOrientation(b) {
+  const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
+  try {
+    for (let o = 2; dv.getUint8(o) === 0xff;) {
+      const marker = dv.getUint8(o + 1);
+      if (marker === 0xda || marker === 0xd9) break; // empiezan los datos de imagen
+      if (marker === 0xe1 && dv.getUint32(o + 4) === 0x45786966) {
+        const tiff = o + 10;
+        const le = dv.getUint16(tiff) === 0x4949;
+        const ifd = tiff + dv.getUint32(tiff + 4, le);
+        for (let i = 0, n = dv.getUint16(ifd, le); i < n; i++) {
+          const e = ifd + 2 + i * 12;
+          if (dv.getUint16(e, le) === 0x0112) return dv.getUint16(e + 8, le) || 1;
+        }
+        return 1;
+      }
+      o += 2 + dv.getUint16(o + 2);
+    }
+  } catch { /* EXIF truncado: se ignora */ }
+  return 1;
+}
+
+async function* imageSources(input, opts) {
+  // Un JPG sin redimensionar se incrusta tal cual, sin pérdida adicional. Si lleva
+  // orientación EXIF (fotos de móvil) no se puede: el PDF la ignora y saldría girado
+  if (input.format === 'jpg' && (opts.resize || 'orig') === 'orig' && jpegOrientation(await input.bytes()) === 1) {
+    yield { jpegBytes: await input.bytes() };
+  } else for await (const canvas of decodePages(input, opts)) yield { canvas };
 }
 
 /** Une varias imágenes y PDF en un solo PDF (acción «Unir en un PDF»). */
@@ -336,14 +380,16 @@ export async function mergeToPdf(inputs, ctx) {
   const pdf = await PDFDocument.create();
   let i = 0;
   for (const input of inputs) {
+    throwIfAborted(ctx.signal);
     ctx.progress(i++ / inputs.length, `Añadiendo ${input.name}`);
     if (input.format === 'pdf') {
-      const src = await PDFDocument.load(await input.bytes(), { ignoreEncryption: true });
+      const src = await loadPdfForEditing(input);
       const pages = await pdf.copyPages(src, src.getPageIndices());
       pages.forEach((p) => pdf.addPage(p));
     } else {
-      await addImagePage(pdf, await imageSource(input, ctx.opts), ctx.opts);
+      for await (const source of imageSources(input, ctx.opts)) await addImagePage(pdf, source, ctx.opts);
     }
+    input.release();
   }
   pdf.setProducer('Converter');
   pdf.setCreator('Converter');
@@ -368,13 +414,19 @@ export default {
         if (to === 'pdf') {
           const { PDFDocument } = await loadPdfLib();
           const pdf = await PDFDocument.create();
-          await addImagePage(pdf, await imageSource(input, opts), opts);
+          for await (const source of imageSources(input, opts)) { throwIfAborted(ctx.signal); await addImagePage(pdf, source, opts); }
           pdf.setProducer('Converter');
           return new Blob([await pdf.save()], { type: 'application/pdf' });
         }
-        const canvas = await decodeToCanvas(input, opts);
-        ctx.progress(null, `Codificando ${FORMATS[to].label}…`);
-        return encodeCanvas(canvas, to, opts, ctx);
+        const blobs = [];
+        for await (const canvas of decodePages(input, opts)) {
+          throwIfAborted(ctx.signal);
+          ctx.progress(null, `Codificando ${FORMATS[to].label}${blobs.length ? ` (página ${blobs.length + 1})` : ''}…`);
+          blobs.push(await encodeCanvas(canvas, to, opts, ctx));
+        }
+        if (blobs.length === 1) return blobs[0];
+        const digits = String(blobs.length).length;
+        return blobs.map((blob, i) => ({ name: `${input.base}-p${String(i + 1).padStart(digits, '0')}.${FORMATS[to].ext}`, blob }));
       },
     },
   ],

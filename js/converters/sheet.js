@@ -2,7 +2,7 @@
 
 import { loadXLSX } from '../loaders.js';
 import { fail, textBlob, escapeHtml, safeName } from '../util.js';
-import { parseTree, writeTree, findRecords, flatten } from '../data/serialize.js';
+import { writeTree, findRecords, flatten } from '../data/serialize.js';
 import { makeHub } from '../doc/hub.js';
 import { writeHub } from './document.js';
 import { readDocument } from '../doc/readers.js';
@@ -18,7 +18,8 @@ const MAX_DOC_ROWS = 20000;
 // ---------------------------------------------------------------- CSV
 
 function detectDelimiter(text) {
-  const sample = text.slice(0, 20000).split(/\r?\n/).filter((l) => l.trim()).slice(0, 20);
+  // Lo que va entre comillas no cuenta: puede contener cualquier separador
+  const sample = text.slice(0, 20000).replace(/"(?:[^"]|"")*"/g, '""').split(/\r?\n/).filter((l) => l.trim()).slice(0, 20);
   if (/^sep=(.)$/i.test(sample[0] || '')) return sample[0].slice(4, 5);
   let best = ',', score = -1;
   for (const d of [',', ';', '\t', '|']) {
@@ -28,6 +29,20 @@ function detectDelimiter(text) {
     if (s > score) { score = s; best = d; }
   }
   return best;
+}
+
+/**
+ * Texto de una celda → número si lo es sin ambigüedad ni pérdida. Los códigos con
+ * ceros a la izquierda y los identificadores de más de 15 cifras siguen siendo texto.
+ * `es`: formato español «1.234,56».
+ */
+export function coerce(v, es = false) {
+  const t = v.trim();
+  let n = null;
+  if (/^-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?$/.test(t) && !(es && /^-?\d{1,3}\.\d{3}$/.test(t))) n = t;
+  else if (es && /^-?(0|[1-9]\d{0,2}(\.\d{3})+|[1-9]\d*)(,\d+)?$/.test(t)) n = t.replace(/\./g, '').replace(',', '.');
+  if (n === null || n.replace(/[eE].*$/, '').replace(/\D/g, '').length > 15) return v;
+  return Number(n);
 }
 
 export function parseCsv(text, delim) {
@@ -56,12 +71,7 @@ export function parseCsv(text, delim) {
   const es = delim === ';';
   return {
     delim,
-    rows: rows.filter((r) => r.some((v) => v !== '')).map((r) => r.map((v) => {
-      const t = v.trim();
-      if (/^-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?$/.test(t) && !(es && /^-?\d{1,3}\.\d{3}$/.test(t))) return Number(t);
-      if (es && /^-?(0|[1-9]\d{0,2}(\.\d{3})+|[1-9]\d*|0)(,\d+)?$/.test(t)) return Number(t.replace(/\./g, '').replace(',', '.'));
-      return v;
-    })),
+    rows: rows.filter((r) => r.some((v) => v !== '')).map((r) => r.map((v) => coerce(v, es))),
   };
 }
 
@@ -77,10 +87,12 @@ function csvCell(v, { delim, decimalComma, safe }) {
   return /["\r\n]|^\s|\s$/.test(s) || s.includes(delim) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 
+// Las hojas de cálculo no guardan zona horaria: sus fechas se leen y escriben
+// siempre como UTC (opción UTC de SheetJS) para que nunca cambien de día
 const isoDate = (d) => {
   if (Number.isNaN(d.getTime())) return '';
-  const iso = d.toISOString();
-  return iso.endsWith('T00:00:00.000Z') ? iso.slice(0, 10) : iso.replace('.000Z', 'Z');
+  const [day, time] = d.toISOString().split('T');
+  return time === '00:00:00.000Z' ? day : `${day} ${time.replace(/(\.000)?Z$/, '')}`;
 };
 
 function toCsv(aoa, opts) {
@@ -97,7 +109,7 @@ async function readWorkbook(input) {
     XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(rows), safeSheet(input.base));
     return wb;
   }
-  return XLSX.read(await input.bytes(), { type: 'array', cellDates: true, dense: true });
+  return XLSX.read(await input.bytes(), { type: 'array', cellDates: true, dense: true, UTC: true });
 }
 
 const safeSheet = (s) => String(s || 'Hoja1').replace(/[\\/?*[\]:]/g, '_').slice(0, 31) || 'Hoja1';
@@ -107,7 +119,7 @@ async function sheetsAoa(wb) {
   const XLSX = await loadXLSX();
   return wb.SheetNames.map((name) => ({
     name,
-    rows: XLSX.utils.sheet_to_json(wb.Sheets[name], { header: 1, raw: true, defval: null, blankrows: false }),
+    rows: XLSX.utils.sheet_to_json(wb.Sheets[name], { header: 1, raw: true, defval: null, blankrows: false, UTC: true }),
   })).filter((s) => s.rows.length);
 }
 
@@ -132,14 +144,14 @@ async function valueToWorkbook(value, name) {
   if (value && typeof value === 'object' && !Array.isArray(value)) {
     const entries = Object.entries(value);
     if (entries.length > 1 && entries.every(([, v]) => Array.isArray(v) && v.every((x) => x && typeof x === 'object'))) {
-      for (const [k, v] of entries) XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(v.map((x) => flatten(x))), safeSheet(k));
+      for (const [k, v] of entries) XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(v.map((x) => flatten(x)), { UTC: true }), safeSheet(k));
       return wb;
     }
   }
   const records = findRecords(value);
   if (!records || !records.length) fail('Los datos no tienen forma de tabla (se esperaba una lista de registros).');
   const rows = records.map((r) => (r && typeof r === 'object' ? flatten(r) : { valor: r }));
-  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows), safeSheet(name));
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows, { UTC: true }), safeSheet(name));
   return wb;
 }
 
@@ -200,7 +212,7 @@ async function writeWorkbook(wb, to, ctx, base) {
   if (BOOK_OUT.includes(to) || to === 'dbf') {
     if (to === 'dbf' && wb.SheetNames.length > 1) wb = { SheetNames: [wb.SheetNames[0]], Sheets: { [wb.SheetNames[0]]: wb.Sheets[wb.SheetNames[0]] } };
     const data = XLSX.write(wb, { bookType: to === 'xls' ? 'biff8' : to, type: 'array', compression: true, cellDates: true });
-    return new Blob([data], { type: 'application/octet-stream' });
+    return new Blob([data]);
   }
   const sheets = await sheetsAoa(wb);
   if (!sheets.length) fail('La hoja está vacía.');
@@ -249,7 +261,12 @@ export default {
         const tables = [...hub.doc.querySelectorAll('table')];
         if (!tables.length) fail('El documento no contiene tablas.');
         const wb = XLSX.utils.book_new();
-        tables.forEach((t, i) => XLSX.utils.book_append_sheet(wb, XLSX.utils.table_to_sheet(t, { raw: false }), `Tabla ${i + 1}`));
+        tables.forEach((t, i) => {
+          // Con raw las celdas llegan como texto y no se pierden los ceros a la izquierda
+          const rows = XLSX.utils.sheet_to_json(XLSX.utils.table_to_sheet(t, { raw: true }), { header: 1, defval: null });
+          const aoa = rows.map((r) => r.map((v) => (typeof v === 'string' ? coerce(v) : v)));
+          XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(aoa), `Tabla ${i + 1}`);
+        });
         return writeWorkbook(wb, to, ctx, input.base);
       },
     },
@@ -257,4 +274,4 @@ export default {
 };
 
 // Para el módulo de datos
-export { valueToWorkbook, writeWorkbook, parseTree };
+export { valueToWorkbook, writeWorkbook };

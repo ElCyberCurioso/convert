@@ -18,7 +18,8 @@ export default {
       exclude: (from, to) => from === to && to !== 'json',
       sameLabels: { json: 'JSON (formatear)' },
       async run(input, to) {
-        const value = await parseTree(input.format, await input.text());
+        // De JSON a JSON los números se copian literalmente, sin pasar por double
+        const value = await parseTree(input.format, await input.text(), { raw: to.startsWith('json') });
         return writeTree(to, value);
       },
     },

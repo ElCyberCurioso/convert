@@ -8,7 +8,7 @@ const SUB_OUT = ['srt', 'vtt', 'sbv', 'ass', 'sub-txt'];
 // ---------------------------------------------------------------- tiempos
 
 function parseTs(s) {
-  const m = /(?:(\d+):)?(\d{1,2}):(\d{1,2})(?:[.,](\d{1,3}))?/.exec(s.trim());
+  const m = /(?:(\d+):)?(\d{1,2}):(\d{1,2})(?:[.,](\d{1,3}))?/.exec((s || '').trim());
   if (!m) return null;
   const [, h = 0, mi, se, ms = '0'] = m;
   return ((Number(h) * 60 + Number(mi)) * 60 + Number(se)) * 1000 + Number(ms.padEnd(3, '0'));
@@ -38,7 +38,27 @@ function parseBlocks(text, arrow) {
   return cues;
 }
 
-const stripTags = (s) => s.replace(/<\/?(?:[biu]|font[^>]*|c(?:\.[^>]*)?|v[^>]*|lang[^>]*|ruby|rt|\d\d:[^>]*)>/gi, '');
+// Formato interno del texto: solo <b>, <i> y <u>, que comparten SRT, WebVTT y ASS
+const keepBasicTags = (s) => s.replace(/<\/?(?:font[^>]*|c(?:\.[^>]*)?|v[^>]*|lang[^>]*|ruby|rt|\d\d:[^>]*)>/gi, '')
+  .replace(/<(\/?)([biu])(?:\.[^>]*)?>/gi, (m, close, tag) => `<${close}${tag.toLowerCase()}>`);
+const plain = (s) => s.replace(/<\/?[biu]>/g, '');
+
+/** Etiquetas ASS {\\b1}{\\i0}… → <b>, </i>…; el resto (posición, color…) se descarta. */
+function assToTags(s) {
+  const open = [];
+  const out = s.replace(/\{([^}]*)\}/g, (m, codes) => [...codes.matchAll(/\\([biu])(\d+)?(?![a-z])/g)].map(([, tag, v]) => {
+    const on = v !== undefined && v !== '0';
+    if (on === open.includes(tag)) return '';
+    if (on) { open.push(tag); return `<${tag}>`; }
+    // cierra en orden para no cruzar etiquetas
+    let close = '';
+    const reopen = [];
+    for (let t; (t = open.pop());) { close += `</${t}>`; if (t === tag) break; reopen.unshift(t); }
+    open.push(...reopen);
+    return close + reopen.map((t) => `<${t}>`).join('');
+  }).join(''));
+  return out + open.reverse().map((t) => `</${t}>`).join('');
+}
 
 function parseSbv(text) {
   const cues = [];
@@ -66,8 +86,7 @@ function parseAss(text) {
     const parts = line.slice(9).split(',');
     const vals = [...parts.slice(0, f.length - 1), parts.slice(f.length - 1).join(',')].map((s) => s.trim());
     const get = (k) => vals[f.indexOf(k)];
-    const body = (get('text') || '')
-      .replace(/\{[^}]*\}/g, '')
+    const body = assToTags(get('text') || '')
       .replace(/\\N/gi, '\n').replace(/\\h/g, '\u00a0').trim();
     if (body) cues.push({ start: parseTs(get('start')), end: parseTs(get('end')), text: body });
   }
@@ -77,10 +96,11 @@ function parseAss(text) {
 function readCues(format, text) {
   text = text.replace(/^\uFEFF/, '');
   let cues;
-  if (format === 'srt') cues = parseBlocks(text, '-->').map((c) => ({ ...c, text: stripTags(c.text).replace(/\{\\[^}]*\}/g, '') }));
-  else if (format === 'vtt') cues = parseBlocks(text.replace(/^WEBVTT[^\n]*\n/, ''), '-->').map((c) => ({ ...c, text: stripTags(c.text) }));
+  if (format === 'srt') cues = parseBlocks(text, '-->').map((c) => ({ ...c, text: keepBasicTags(c.text).replace(/\{\\[^}]*\}/g, '') }));
+  else if (format === 'vtt') cues = parseBlocks(text.replace(/^WEBVTT[^\n]*\n/, ''), '-->').map((c) => ({ ...c, text: keepBasicTags(c.text) }));
   else if (format === 'sbv') cues = parseSbv(text);
   else if (format === 'ass') cues = parseAss(text);
+  cues = cues?.filter((c) => c.start !== null && c.end !== null);
   if (!cues?.length) fail('No se encontraron subtítulos en el archivo.');
   return cues;
 }
@@ -91,9 +111,9 @@ function writeCues(to, cues, base) {
   switch (to) {
     case 'srt': return textBlob(cues.map((c, i) => `${i + 1}\n${fmtTs(c.start)} --> ${fmtTs(c.end)}\n${c.text}\n`).join('\n'), 'application/x-subrip');
     case 'vtt': return textBlob(`WEBVTT\n\n${cues.map((c) => `${fmtTs(c.start, '.')} --> ${fmtTs(c.end, '.')}\n${c.text.replace(/-->/g, '→')}\n`).join('\n')}`, 'text/vtt');
-    case 'sbv': return textBlob(cues.map((c) => `${fmtTs(c.start, '.', 1)},${fmtTs(c.end, '.', 1)}\n${c.text}\n`).join('\n'), 'text/plain');
+    case 'sbv': return textBlob(cues.map((c) => `${fmtTs(c.start, '.', 1)},${fmtTs(c.end, '.', 1)}\n${plain(c.text)}\n`).join('\n'), 'text/plain');
     case 'ass': {
-      const esc = (s) => s.replace(/\n/g, '\\N').replace(/[{}]/g, '');
+      const esc = (s) => s.replace(/\n/g, '\\N').replace(/[{}]/g, '').replace(/<(\/?)([biu])>/g, (m, close, tag) => `{\\${tag}${close ? 0 : 1}}`);
       return textBlob(`[Script Info]
 ; Generado con Converter
 Title: ${base}

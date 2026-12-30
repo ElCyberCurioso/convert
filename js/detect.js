@@ -42,6 +42,11 @@ function sniff(b) {
   }
   if (b.length >= 12 && ascii(b, 4, 4) === 'ftyp') {
     const brand = ascii(b, 8, 4);
+    // «mif1» es genérico (HEIF): las marcas compatibles dicen si dentro hay AVIF
+    if (brand === 'mif1' || brand === 'msf1') {
+      const size = Math.min(((b[0] << 24) | (b[1] << 16) | (b[2] << 8) | b[3]) >>> 0, b.length);
+      for (let o = 16; o + 4 <= size; o += 4) if (/^avi[fs]$/.test(ascii(b, o, 4))) return { id: 'avif', family: 'ftyp' };
+    }
     if (['heic', 'heix', 'heim', 'heis', 'hevc', 'hevx', 'mif1', 'msf1'].includes(brand)) return { id: 'heic', family: 'ftyp' };
     if (brand === 'avif' || brand === 'avis') return { id: 'avif', family: 'ftyp' };
     if (brand === 'qt  ') return { id: 'mov', family: 'ftyp' };

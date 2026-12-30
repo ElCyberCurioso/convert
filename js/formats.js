@@ -65,6 +65,7 @@ export const FORMATS = {
 
   // Documentos
   pdf: F('doc', 'PDF', ['pdf'], 'application/pdf'),
+  'pdf-split': F('doc', 'PDF por página', ['pdf'], 'application/pdf', { variant: true }),
   docx: F('doc', 'DOCX (Word)', ['docx', 'docm', 'dotx'], 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'),
   odt: F('doc', 'ODT (LibreOffice)', ['odt'], 'application/vnd.oasis.opendocument.text'),
   rtf: F('doc', 'RTF', ['rtf'], 'application/rtf'),

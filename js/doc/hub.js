@@ -7,22 +7,29 @@
 
 import { dataURLToBytes } from '../util.js';
 
-const DROP = 'script,style,iframe,frame,frameset,object,embed,link,meta,noscript,template,base,form,input,button,select,textarea,canvas,audio,video,source,track,applet,svg,math';
+const DROP = 'script,style,iframe,frame,frameset,noframes,noembed,object,embed,link,meta,noscript,template,base,form,input,button,select,textarea,canvas,audio,video,source,track,applet,svg,math';
 
 /** Crea un documento HTML inerte (DOMParser no ejecuta scripts ni carga recursos). */
 export function parseHtml(html) {
   return new DOMParser().parseFromString(html, 'text/html');
 }
 
+// Los navegadores ignoran espacios y caracteres de control dentro del esquema de una
+// URL («java\nscript:»), así que se quitan antes de comprobarlo
+const ACTIVE_URL = /^(javascript|vbscript|data:text\/html|data:application\/xhtml)/i;
+const isActiveUrl = (v) => ACTIVE_URL.test(v.replace(/[\u0000-\u0020\u007f-\u00a0]/g, ''));
+
 /** Limpia el DOM: quita elementos activos, manejadores de eventos y URLs peligrosas. */
 export function cleanDoc(doc) {
+  // Listas de tareas: la casilla pasa a texto antes de descartar los formularios
+  doc.querySelectorAll('input[type=checkbox]').forEach((n) => n.replaceWith(n.hasAttribute('checked') ? '☑ ' : '☐ '));
   doc.querySelectorAll(DROP).forEach((n) => n.remove());
   for (const el of doc.body.querySelectorAll('*')) {
     for (const a of [...el.attributes]) {
       const n = a.name.toLowerCase();
       if (n.startsWith('on') || n === 'style' || n === 'srcset' || n === 'class' && !/^language-/.test(a.value)) {
         el.removeAttribute(a.name);
-      } else if ((n === 'href' || n === 'src' || n === 'xlink:href') && /^\s*(javascript|vbscript|data:text\/html)/i.test(a.value)) {
+      } else if ((n === 'href' || n === 'src' || n === 'xlink:href') && isActiveUrl(a.value)) {
         el.removeAttribute(a.name);
       }
     }
@@ -133,8 +140,6 @@ export function domToBlocks(root) {
         for (const li of el.children) {
           if (li.tagName !== 'LI') continue;
           const b = domToBlocks(li);
-          const box = li.querySelector(':scope > input[type=checkbox]');
-          if (box && b[0]?.t === 'p') b[0].runs.unshift({ text: box.checked ? '☑ ' : '☐ ' });
           items.push(b.length ? b : [{ t: 'p', runs: [{ text: '' }] }]);
         }
         if (items.length) blocks.push({ t: 'list', ordered: tag === 'OL', start: Number(el.getAttribute('start')) || 1, items });

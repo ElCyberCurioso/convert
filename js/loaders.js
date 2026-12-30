@@ -1,9 +1,9 @@
 // Carga perezosa de librerías: solo se descarga lo que hace falta
 // para la conversión que se va a hacer.
 
-export const VENDOR = new URL('../vendor/', import.meta.url).href;
-
 import { UserError } from './util.js';
+
+export const VENDOR = new URL('../vendor/', import.meta.url).href;
 
 // ¿Está publicada la carpeta vendor/? Si falta (sitio publicado sin ejecutar
 // `npm run vendor`), todas las conversiones fallarían con errores crípticos.
@@ -110,17 +110,22 @@ export const loadPdfjs = () => once('pdfjs', async () => {
 });
 
 /** Abre un PDF con pdf.js con las rutas de recursos auto-alojadas. */
-export async function openPdf(bytes) {
+export async function openPdf(bytes, password = '') {
   const pdfjs = await loadPdfjs();
   return pdfjs.getDocument({
     data: bytes,
+    password: password || undefined,
     cMapUrl: VENDOR + 'pdfjs/cmaps/',
     cMapPacked: true,
     standardFontDataUrl: VENDOR + 'pdfjs/standard_fonts/',
     wasmUrl: VENDOR + 'pdfjs/wasm/',
     isEvalSupported: false,
     enableXfa: false,
-  }).promise;
+  }).promise.catch((e) => {
+    if (e?.name === 'PasswordException') throw new UserError(password ? 'Contraseña incorrecta.' : 'El PDF está protegido con contraseña: escríbela en los ajustes.');
+    if (e?.name === 'InvalidPDFException') throw new UserError('El PDF está dañado o no es un PDF válido.');
+    throw e;
+  });
 }
 
 export const loadLibarchive = () => once('libarchive', async () => {

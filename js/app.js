@@ -4,10 +4,11 @@
 import { detectFormat } from './detect.js';
 import { Input, targetsFor, convert, catalog, optionsFor, MERGES } from './engine.js';
 import { CATEGORIES, fmt } from './formats.js';
-import { OPTION_DEFS, relevantOptions, defaults } from './options.js';
-import { formatBytes, UserError } from './util.js';
+import { OPTION_DEFS, relevantOptions, defaults, persistable } from './options.js';
+import { abortable, formatBytes, UserError } from './util.js';
 import { icon } from './icons.js';
-import { loadFflate, vendorAvailable } from './loaders.js';
+import { vendorAvailable } from './loaders.js';
+import { makeZip } from './zip.js';
 import { h, store, copyText } from './dom.js';
 import { initTextTool, selectTextOp, TEXT_OPS } from './text-tool.js';
 
@@ -26,13 +27,13 @@ const MEDIA_CATS = new Set(['audio', 'video']);
 
 const state = {
   items: [],
-  opts: { ...defaults(), ...store.get('opts', {}) },
+  opts: { ...defaults(), ...persistable(store.get('opts', {})) },
   lastTarget: store.get('lastTarget', {}),
   running: false,
-  merge: null, // { status, msg, progress, outputs, error }
+  merge: null, // { status, msg, progress, outputs, ctrl }
 };
-delete state.opts.password; // nunca se recuerda la contraseña
 let seq = 0;
+const TITLE = document.title;
 
 const els = {
   input: $('#file-input'),
@@ -47,9 +48,40 @@ const els = {
 
 // ---------------------------------------------------------------- añadir archivos
 
+const MAX_FILES = 1000;
+const SYSTEM_FILES = /^(\.DS_Store|Thumbs\.db|desktop\.ini)$/i;
+
+/** Archivos soltados, entrando en las carpetas (que `dataTransfer.files` no abre). */
+async function droppedFiles(dt) {
+  // Hay que leerlo todo antes del primer await: después el navegador vacía `dt`
+  const files = [...dt.files];
+  const entries = [...dt.items].filter((i) => i.kind === 'file').map((i) => i.webkitGetAsEntry?.());
+  if (!entries.some((e) => e?.isDirectory)) return files;
+  const out = [];
+  const walk = async (entry) => {
+    if (!entry || out.length > MAX_FILES) return;
+    if (entry.isFile) {
+      if (!SYSTEM_FILES.test(entry.name)) out.push(await new Promise((res, rej) => { entry.file(res, rej); }));
+      return;
+    }
+    const reader = entry.createReader();
+    // readEntries devuelve tandas de 100 como máximo; una vacía indica el final
+    for (let batch; (batch = await new Promise((res, rej) => { reader.readEntries(res, rej); })).length;) {
+      for (const e of batch) await walk(e);
+    }
+  };
+  for (const e of entries) await walk(e);
+  return out;
+}
+
 async function addFiles(fileList) {
-  const files = [...fileList].filter((f) => f && f.size !== undefined);
+  let files = [...fileList].filter((f) => f && f.size !== undefined);
   if (!files.length) return;
+  const extra = state.items.length + files.length - MAX_FILES;
+  if (extra > 0) {
+    files = files.slice(0, Math.max(0, files.length - extra));
+    window.alert(`La cola admite ${MAX_FILES} archivos: ${extra} se han quedado fuera.`);
+  }
   window.showTab?.('tab-files', true);
   for (const file of files) {
     const det = await detectFormat(file);
@@ -101,6 +133,9 @@ function renderItem(item) {
     h('div', { class: 'card-title' },
       h('span', { class: 'name', text: item.file.name, title: item.file.name }),
       h('span', { class: 'meta', text: meta.join(' · ') })),
+    h('span', { class: 'move' },
+      h('button', { class: 'icon-btn', type: 'button', title: 'Subir', 'aria-label': `Subir ${item.file.name}`, dataset: { move: '-1' }, onclick: () => moveItem(item, -1) }, icon('up')),
+      h('button', { class: 'icon-btn', type: 'button', title: 'Bajar', 'aria-label': `Bajar ${item.file.name}`, dataset: { move: '1' }, onclick: () => moveItem(item, 1) }, icon('down'))),
     h('button', { class: 'icon-btn', type: 'button', title: 'Quitar', 'aria-label': `Quitar ${item.file.name}`, onclick: () => removeItem(item) }, icon('x')));
 
   const notes = [];
@@ -206,11 +241,35 @@ function paintProgress(item) {
   msg.classList.toggle('error', item.status === 'error');
 }
 
-let rafPending = new Set();
+// Con temporizador y no con requestAnimationFrame, que se detiene en segundo plano:
+// justo cuando el progreso del título de la pestaña es lo único visible
+const pendingPaint = new Set();
 function scheduleProgress(item) {
-  if (rafPending.has(item)) return;
-  rafPending.add(item);
-  requestAnimationFrame(() => { rafPending.delete(item); paintProgress(item); });
+  if (pendingPaint.has(item)) return;
+  pendingPaint.add(item);
+  setTimeout(() => { pendingPaint.delete(item); paintProgress(item); paintTitle(); }, 60);
+}
+
+/** Progreso en el título de la pestaña, para seguirlo desde otra. */
+function paintTitle() {
+  const active = state.items.filter((i) => i.status === 'running' || i.status === 'queued');
+  if (!active.length) { document.title = TITLE; return; }
+  const p = active.find((i) => i.status === 'running')?.progress;
+  document.title = `${active.length > 1 ? `Quedan ${active.length}` : p ? `${Math.round(p * 100)} %` : 'Convirtiendo…'} · Converter`;
+}
+
+function moveItem(item, by) {
+  const from = state.items.indexOf(item);
+  const to = from + by;
+  if (to < 0 || to >= state.items.length) return;
+  state.items.splice(from, 1);
+  state.items.splice(to, 0, item);
+  els.queue.insertBefore(item.el.root, state.items[to + 1]?.el.root || null);
+  refresh();
+  // Mover el nodo le quita el foco: se devuelve para poder seguir con el teclado
+  const btn = $(`[data-move="${by}"]`, item.el.root);
+  (btn.disabled ? $(`[data-move="${-by}"]`, item.el.root) : btn).focus();
+  announce(`${item.file.name}: posición ${to + 1} de ${state.items.length}.`);
 }
 
 function setTarget(item, to, remember = true) {
@@ -276,12 +335,11 @@ async function runItem(item) {
     progress: (p, msg) => { item.progress = p; if (msg) item.msg = msg; scheduleProgress(item); },
   };
   try {
-    const outs = await convert(item.input, item.to, ctx);
-    if (item.ctrl.signal.aborted) throw new DOMException('Cancelado', 'AbortError');
+    const outs = await abortable(convert(item.input, item.to, ctx), item.ctrl.signal);
     item.outputs = outs.map((o) => ({ ...o, url: URL.createObjectURL(o.blob) }));
     item.status = 'done';
     const s = (performance.now() - t0) / 1000;
-    item.msg = `Listo en ${s < 10 ? s.toFixed(1).replace('.', ',') : Math.round(s)} s · ${outs.length > 1 ? `${outs.length} archivos` : formatBytes(outs[0].blob.size)}`;
+    item.msg = `Listo en ${s < 10 ? s.toFixed(1).replace('.', ',') : Math.round(s)} s · ${outs.length > 1 ? `${outs.length} archivos` : formatBytes(outs[0].blob.size)}${savings(item, outs)}`;
     announce(`${item.file.name}: conversión terminada.`);
   } catch (e) {
     if (item.ctrl.signal.aborted || e?.name === 'AbortError') {
@@ -293,23 +351,21 @@ async function runItem(item) {
       announce(`${item.file.name}: error.`);
     }
   }
+  item.input.release();
   renderItem(item);
+}
+
+/** « (−62 %)» si la conversión, dentro del mismo tipo de archivo, ahorra espacio. */
+function savings(item, outs) {
+  if (outs.length > 1 || fmt(item.to).cat !== fmt(item.det.id).cat || !item.file.size) return '';
+  const saved = Math.round((1 - outs[0].blob.size / item.file.size) * 100);
+  return saved > 0 ? ` (−${saved} %)` : '';
 }
 
 // ---------------------------------------------------------------- acciones globales
 
 async function downloadZip(files, name) {
-  const { zipSync } = await loadFflate();
-  const entries = {};
-  const used = new Set();
-  for (const f of files) {
-    let n = f.name.replace(/^\/+/, '');
-    const dot = n.lastIndexOf('.');
-    for (let k = 2; used.has(n.toLowerCase()); k++) n = dot > 0 ? `${f.name.slice(0, dot)} (${k})${f.name.slice(dot)}` : `${f.name} (${k})`;
-    used.add(n.toLowerCase());
-    entries[n] = [new Uint8Array(await f.blob.arrayBuffer()), { level: /\.(zip|gz|7z|xz|bz2|jpe?g|png|gif|webp|avif|mp[34]|m4a|webm|mkv|mov|docx|xlsx|odt|ods|epub|woff2?)$/i.test(n) ? 0 : 6 }];
-  }
-  const url = URL.createObjectURL(new Blob([zipSync(entries)], { type: 'application/zip' }));
+  const url = URL.createObjectURL(await makeZip(files));
   const a = h('a', { href: url, download: name });
   document.body.append(a);
   a.click();
@@ -327,19 +383,35 @@ function commonTargets() {
 
 async function runMerge(m) {
   const inputs = state.items.filter((i) => m.accepts(i.det.id)).map((i) => i.input);
-  state.merge = { label: m.label, status: 'running', msg: 'Preparando…', progress: null, outputs: [] };
+  closeMerge();
+  const merge = { label: m.label, status: 'running', msg: 'Preparando…', progress: null, outputs: [], ctrl: new AbortController() };
+  state.merge = merge;
+  refresh();
   renderMerge();
-  const ctx = { opts: { ...state.opts }, progress: (p, msg) => { state.merge.progress = p; if (msg) state.merge.msg = msg; renderMerge(); } };
+  const { signal } = merge.ctrl;
+  const ctx = { opts: { ...state.opts }, signal, progress: (p, msg) => { merge.progress = p; if (msg) merge.msg = msg; if (state.merge === merge) paintMerge(); } };
   try {
-    const outs = await m.run(inputs, ctx);
-    state.merge.outputs = outs.map((o) => ({ ...o, url: URL.createObjectURL(o.blob) }));
-    state.merge.status = 'done';
-    state.merge.msg = `${inputs.length} archivos combinados`;
+    const outs = await abortable(m.run(inputs, ctx), signal);
+    merge.outputs = outs.map((o) => ({ ...o, url: URL.createObjectURL(o.blob) }));
+    merge.status = 'done';
+    merge.msg = `${inputs.length} archivos combinados · ${formatBytes(outs[0].blob.size)}`;
   } catch (e) {
-    state.merge.status = 'error';
-    state.merge.msg = e instanceof UserError ? e.message : `Error inesperado: ${e?.message || e?.type || e}`;
-    console.error(e);
+    merge.status = signal.aborted ? 'canceled' : 'error';
+    merge.msg = signal.aborted ? 'Cancelado' : e instanceof UserError ? e.message : `Error inesperado: ${e?.message || e?.type || e}`;
+    if (!signal.aborted) console.error(e);
   }
+  inputs.forEach((i) => i.release());
+  if (state.merge !== merge) return; // se cerró mientras trabajaba
+  renderMerge();
+  refresh();
+}
+
+function closeMerge() {
+  const m = state.merge;
+  if (!m) return;
+  m.ctrl.abort();
+  m.outputs.forEach((o) => URL.revokeObjectURL(o.url));
+  state.merge = null;
   renderMerge();
 }
 
@@ -347,24 +419,41 @@ function renderMerge() {
   let box = $('#merge-result');
   const m = state.merge;
   if (!m) { box?.remove(); return; }
-  if (!box) { box = h('section', { id: 'merge-result', class: 'card merge', 'aria-live': 'polite' }); els.queue.before(box); }
+  if (!box) { box = h('section', { id: 'merge-result', class: 'card merge', 'aria-label': 'Archivos combinados' }); els.queue.before(box); }
   box.dataset.status = m.status;
+  const running = m.status === 'running';
   box.replaceChildren(
     h('div', { class: 'card-head' },
       h('span', { class: 'badge' }, icon('merge')),
-      h('div', { class: 'card-title' }, h('span', { class: 'name', text: m.label }), h('span', { class: 'meta', text: m.msg })),
-      h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Cerrar', onclick: () => { m.outputs.forEach((o) => URL.revokeObjectURL(o.url)); state.merge = null; renderMerge(); } }, icon('x'))),
-    m.status === 'running' ? h('div', { class: 'bar' + (m.progress == null ? ' indeterminate' : '') }, h('span', { style: null })) : null,
-    m.outputs.length ? renderOutputs(m.outputs, 'combinado') : null,
+      h('div', { class: 'card-title' }, h('span', { class: 'name', text: m.label }), h('span', { class: `meta wrap${m.status === 'error' ? ' error' : ''}`, role: 'status' })),
+      running ? h('button', { class: 'btn small ghost', type: 'button', onclick: () => m.ctrl.abort() }, icon('stop'), h('span', { text: 'Cancelar' })) : null,
+      h('button', { class: 'icon-btn', type: 'button', title: 'Cerrar', 'aria-label': 'Cerrar el resultado combinado', onclick: () => { closeMerge(); refresh(); } }, icon('x'))),
+    ...(running ? [h('div', { class: 'bar', role: 'progressbar', 'aria-label': 'Progreso', 'aria-valuemin': '0', 'aria-valuemax': '100' }, h('span'))] : []),
+    ...(m.outputs.length ? [renderOutputs(m.outputs, 'combinado')] : []),
   );
-  const fill = $('.bar span', box);
-  if (fill && m.progress != null) fill.style.width = `${Math.round(m.progress * 100)}%`;
+  paintMerge();
+}
+
+function paintMerge() {
+  const box = $('#merge-result');
+  const m = state.merge;
+  $('.meta', box).textContent = m.msg;
+  const bar = $('.bar', box);
+  if (!bar) return;
+  bar.classList.toggle('indeterminate', m.progress == null);
+  $('span', bar).style.width = `${Math.round((m.progress || 0) * 100)}%`;
 }
 
 function refresh() {
   renderToolbar();
   renderOptions();
   document.body.classList.toggle('has-items', state.items.length > 0);
+  els.queue.classList.toggle('sortable', state.items.length > 1);
+  state.items.forEach((item, i) => {
+    $('[data-move="-1"]', item.el.root).disabled = i === 0;
+    $('[data-move="1"]', item.el.root).disabled = i === state.items.length - 1;
+  });
+  paintTitle();
 }
 
 function renderToolbar() {
@@ -398,7 +487,8 @@ function renderToolbar() {
 
 function clearAll() {
   for (const it of [...state.items]) removeItem(it);
-  if (state.merge) { state.merge.outputs.forEach((o) => URL.revokeObjectURL(o.url)); state.merge = null; renderMerge(); }
+  closeMerge();
+  refresh();
   els.input.value = '';
 }
 
@@ -426,8 +516,17 @@ function renderOptions() {
   const focused = document.activeElement?.dataset?.opt;
   body.replaceChildren(...sorted.map(([label, keys]) => h('fieldset', { class: 'opt-group' },
     labels.size > 1 ? h('legend', { text: label }) : null,
-    h('div', { class: 'opt-grid' }, keys.map((k) => optionField(k))))));
+    h('div', { class: 'opt-grid' }, keys.map((k) => optionField(k))))),
+  h('div', { class: 'opt-foot' }, h('button', { class: 'btn small ghost', type: 'button', onclick: resetOptions }, icon('retry'), h('span', { text: 'Restablecer ajustes' }))));
   if (focused) body.querySelector(`[data-opt="${focused}"]`)?.focus();
+}
+
+function resetOptions() {
+  state.opts = defaults();
+  store.set('opts', {});
+  renderOptions();
+  $('.opt-foot button').focus();
+  announce('Ajustes restablecidos.');
 }
 
 function optionField(key) {
@@ -436,9 +535,7 @@ function optionField(key) {
   const id = `opt-${key}`;
   const save = (val) => {
     state.opts[key] = val;
-    const persist = { ...state.opts };
-    delete persist.password;
-    store.set('opts', persist);
+    store.set('opts', persistable(state.opts));
   };
   let control;
   if (d.type === 'select') {
@@ -542,7 +639,7 @@ function setupDrop() {
     e.preventDefault();
     depth = 0;
     document.body.classList.remove('dragging');
-    addFiles(e.dataTransfer.files);
+    droppedFiles(e.dataTransfer).then(addFiles).catch((err) => { console.error(err); window.alert('No se pudo leer la carpeta.'); });
   });
   window.addEventListener('paste', (e) => {
     if (e.target.closest?.('input, textarea')) return;
@@ -554,19 +651,21 @@ function setupDrop() {
 
 function setupTheme() {
   const btn = $('#theme');
-  const apply = (t) => {
-    if (t) document.documentElement.dataset.theme = t; else delete document.documentElement.dataset.theme;
-    const dark = t ? t === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches;
+  const system = matchMedia('(prefers-color-scheme: dark)');
+  const apply = () => {
+    window.applyTheme(); // js/theme.js, que ya lo aplicó antes de pintar la página
+    const t = document.documentElement.dataset.theme;
+    const dark = t ? t === 'dark' : system.matches;
     btn.replaceChildren(icon(dark ? 'sun' : 'moon'));
     btn.setAttribute('aria-label', dark ? 'Usar tema claro' : 'Usar tema oscuro');
     btn.title = btn.getAttribute('aria-label');
   };
-  apply(store.get('theme', null));
+  apply();
+  system.addEventListener('change', apply);
   btn.addEventListener('click', () => {
-    const cur = document.documentElement.dataset.theme || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
-    const next = cur === 'dark' ? 'light' : 'dark';
-    store.set('theme', next);
-    apply(next);
+    const cur = document.documentElement.dataset.theme || (system.matches ? 'dark' : 'light');
+    store.set('theme', cur === 'dark' ? 'light' : 'dark');
+    apply();
   });
 }
 
@@ -594,6 +693,7 @@ function setupTabs() {
     });
   });
   window.showTab = show;
+  window.addEventListener('hashchange', () => { if (location.hash === '#texto') show('tab-text'); });
   const initial = location.hash === '#texto' ? 'tab-text' : store.get('tab', 'tab-files');
   if (initial === 'tab-text') show('tab-text', true);
 }
@@ -610,11 +710,39 @@ function checkVendor() {
   });
 }
 
+/**
+ * Modo sin conexión. Solo existe en el sitio construido (npm run build añade la
+ * etiqueta «converter-build»): en desarrollo la caché serviría código antiguo.
+ */
+async function setupOffline() {
+  if (!$('meta[name="converter-build"]') || !navigator.serviceWorker) return;
+  const updating = !!navigator.serviceWorker.controller;
+  try {
+    const reg = await navigator.serviceWorker.register('sw.js');
+    const offer = (worker) => {
+      if (!worker || !updating || $('#update')) return;
+      const reload = () => {
+        navigator.serviceWorker.addEventListener('controllerchange', () => location.reload(), { once: true });
+        worker.postMessage('activar');
+      };
+      document.body.append(h('div', { id: 'update', class: 'toast', role: 'status' }, h('span', { text: 'Hay una versión nueva.' }),
+        h('button', { class: 'btn small primary', type: 'button', onclick: reload }, 'Actualizar'),
+        h('button', { class: 'icon-btn', type: 'button', title: 'Ahora no', 'aria-label': 'Ahora no', onclick: () => $('#update').remove() }, icon('x'))));
+    };
+    offer(reg.waiting);
+    reg.addEventListener('updatefound', () => {
+      const worker = reg.installing;
+      worker.addEventListener('statechange', () => { if (worker.state === 'installed') offer(worker); });
+    });
+  } catch (e) { console.warn('Sin modo sin conexión:', e); }
+}
+
 setupDrop();
 setupTheme();
 initTextTool();
 setupTabs();
 checkVendor();
+setupOffline();
 if (matchMedia('(max-width: 640px)').matches) els.options.open = false;
 // En GitHub Pages se enlaza el repositorio automáticamente (usuario.github.io/repo/)
 if (location.hostname.endsWith('.github.io')) {

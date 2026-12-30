@@ -2,6 +2,8 @@
 // Las codificaciones trabajan sobre bytes (la entrada puede ser texto UTF-8,
 // hexadecimal o Base64) para que, por ejemplo, Hex → Base64 sea directo.
 
+import { parseJson } from '../util.js';
+
 const enc = new TextEncoder();
 const utf8 = (s) => enc.encode(s);
 const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
@@ -155,9 +157,10 @@ function unicodeEscape(s) {
 }
 
 function unicodeUnescape(s) {
-  return s.replace(/\\(u\{[0-9a-f]+\}|u[0-9a-f]{4}|x[0-9a-f]{2}|[0-7]{1,3}|[nrtbfv0'"\\/])/gi, (m, e) => {
+  return s.replace(/\\(u\{[0-9a-fA-F]+\}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|x[0-9a-fA-F]{2}|[0-7]{1,3}|[nrtbfv0'"\\/])/g, (m, e) => {
     const c = e[0];
     if (c === 'u' && e[1] === '{') { const cp = parseInt(e.slice(2, -1), 16); return cp <= 0x10ffff ? String.fromCodePoint(cp) : m; }
+    if (c === 'U') { const cp = parseInt(e.slice(1), 16); return cp <= 0x10ffff ? String.fromCodePoint(cp) : m; } // Python, C
     if (c === 'u') return String.fromCharCode(parseInt(e.slice(1), 16));
     if (c === 'x') return String.fromCharCode(parseInt(e.slice(1), 16));
     if (/[0-7]/.test(c) && e !== '0') return String.fromCharCode(parseInt(e, 8));
@@ -189,9 +192,11 @@ function qpDecode(s) {
   // Saltos suaves fuera; los duros (CRLF en QP) vuelven a LF
   const t = s.replace(/=\r?\n/g, '').replace(/\r\n/g, '\n');
   const out = [];
-  for (let i = 0; i < t.length; i++) {
-    if (t[i] === '=' && /^[0-9a-f]{2}$/i.test(t.substr(i + 1, 2))) { out.push(parseInt(t.substr(i + 1, 2), 16)); i += 2; }
-    else out.push(...utf8(t[i]));
+  for (let i = 0; i < t.length;) {
+    if (t[i] === '=' && /^[0-9a-f]{2}$/i.test(t.substr(i + 1, 2))) { out.push(parseInt(t.substr(i + 1, 2), 16)); i += 3; continue; }
+    const ch = String.fromCodePoint(t.codePointAt(i)); // los emoji ocupan dos unidades
+    for (const x of utf8(ch)) out.push(x);
+    i += ch.length;
   }
   return new Uint8Array(out);
 }
@@ -292,6 +297,32 @@ function jwtDecode(token) {
   return { text, note: notes.join(' · ') || null };
 }
 
+// ---------------------------------------------------------------- fechas Unix
+
+/** Marca de tiempo (s, ms, µs o ns, según sus cifras) → fecha; una fecha → marca. */
+function timestamp(s) {
+  const t = s.trim();
+  if (!t) return '';
+  let date;
+  if (/^-?\d+([.,]\d+)?$/.test(t)) {
+    const digits = t.replace(/^-|[.,].*$/g, '').length;
+    date = new Date(Number(t.replace(',', '.')) * (digits <= 11 ? 1e3 : digits <= 14 ? 1 : digits <= 17 ? 1e-3 : 1e-6));
+  } else date = new Date(t);
+  if (Number.isNaN(date.getTime())) return bad('Escribe una marca de tiempo Unix (1735689600) o una fecha (2025-01-01T00:00:00Z).');
+  const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  return [
+    `UTC:          ${date.toISOString()}`,
+    `Local:        ${date.toLocaleString('es-ES', { dateStyle: 'full', timeStyle: 'long' })} (${zone})`,
+    `Segundos:     ${Math.floor(date.getTime() / 1000)}`,
+    `Milisegundos: ${date.getTime()}`,
+  ].join('\n');
+}
+
+const jsonOp = (indent) => (s) => {
+  if (!s.trim()) return '';
+  try { return JSON.stringify(parseJson(s, { raw: true }), null, indent); } catch (e) { return bad(`JSON no válido: ${e.message}`); }
+};
+
 // ---------------------------------------------------------------- transformaciones
 
 const words = (s) => s
@@ -362,6 +393,7 @@ export const OPS = [
   },
   { id: 'd-puny', group: 'decode', label: 'Punycode (IDN)', kind: 'text', run: punyDecode },
   { id: 'jwt', group: 'decode', label: 'JWT', kind: 'text', run: jwtDecode },
+  { id: 'timestamp', group: 'decode', label: 'Fecha Unix ↔ fecha', kind: 'text', run: timestamp },
 
   // Hashes
   { id: 'hashes', group: 'hash', label: 'Todos los hashes', kind: 'hash' },
@@ -369,6 +401,8 @@ export const OPS = [
   { id: 'ntlm', group: 'hash', label: 'NTLM', kind: 'hash' },
 
   // Transformar
+  { id: 'json-fmt', group: 'transform', label: 'Formatear JSON', kind: 'text', run: jsonOp(2) },
+  { id: 'json-min', group: 'transform', label: 'Minificar JSON', kind: 'text', run: jsonOp(0) },
   { id: 'upper', group: 'transform', label: 'MAYÚSCULAS', kind: 'text', run: (s) => s.toLocaleUpperCase('es') },
   { id: 'lower', group: 'transform', label: 'minúsculas', kind: 'text', run: (s) => s.toLocaleLowerCase('es') },
   { id: 'title', group: 'transform', label: 'Tipo Título', kind: 'text', run: (s) => s.toLocaleLowerCase('es').replace(/(^|[\s\-_/(«"'¿¡])(\p{L})/gu, (m, a, b) => a + b.toLocaleUpperCase('es')) },
@@ -413,6 +447,8 @@ export function suggest(text) {
   if (!t || t.length > 200000) return [];
   const out = [];
   const compact = t.replace(/\r?\n/g, '');
+  if (/^[{[]/.test(t)) { try { JSON.parse(t); return ['json-fmt']; } catch { /* no es JSON */ } }
+  if (/^1\d{9}(\d{3})?$/.test(t)) return ['timestamp'];
   if (/^(Bearer\s+)?eyJ[\w-]+\.eyJ[\w-]*\.[\w-]*$/.test(t)) out.push('jwt');
   if (/(^|\.)xn--[a-z0-9-]+/i.test(t) && !/\s/.test(t)) out.push('d-puny');
   if (/%[0-9a-f]{2}/i.test(t)) out.push('d-url');
