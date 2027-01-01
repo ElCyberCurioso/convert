@@ -18,11 +18,16 @@ const END = '<!-- /formatos -->';
 const GENERIC = new Set(['hashes', 'zip', 'gz', 'b64', 'datauri', 'hex']);
 
 function tables() {
-  const byCat = Map.groupBy(catalog(), (f) => f.cat);
-  return [...byCat].map(([cat, formats]) => [
-    `### ${CATEGORIES[cat]}`, '', '| Entrada | Extensiones | Se convierte a |', '|---|---|---|',
+  const byCat = [...Map.groupBy(catalog(), (f) => f.cat)];
+  const short = (f) => f.label.replace(/ \(.+\)$/, '');
+  const summary = ['| Tipo | Abre |', '|---|---|', ...byCat.map(([cat, formats]) => `| **${CATEGORIES[cat]}** | ${formats.map(short).join(', ')} |`)].join('\n');
+  const details = byCat.map(([cat, formats]) => [
+    '<details>', `<summary><b>${CATEGORIES[cat]}</b>: a qué se convierte cada formato</summary>`, '',
+    '| Entrada | Extensiones | Se convierte a |', '|---|---|---|',
     ...formats.map((f) => `| ${f.label} | ${f.exts.map((e) => `\`.${e}\``).join(' ')} | ${f.targets.filter((t) => !GENERIC.has(t.id) || (f.cat === 'archive' && t.id === 'zip')).map((t) => t.label).join(', ')} |`),
-  ].join('\n')).join('\n\n');
+    '', '</details>',
+  ].join('\n'));
+  return [summary, ...details].join('\n\n');
 }
 
 export function render(readme) {
@@ -30,7 +35,7 @@ export function render(readme) {
   const pairs = formats.reduce((n, f) => n + f.targets.length, 0);
   const num = (n) => String(n).replace(/\B(?=(\d{3})+$)/g, '.');
   const head = readme.slice(0, readme.indexOf(START) + START.length)
-    .replace(/\*\*\d+ formatos\s+de entrada y [\d.]+ conversiones\*\*/, `**${formats.length} formatos\nde entrada y ${num(pairs)} conversiones**`)
+    .replace(/\*\*\d+ formatos de entrada y [\d.]+ conversiones\*\*/, `**${formats.length} formatos de entrada y ${num(pairs)} conversiones**`)
     .replace(/\*\*\d+ operaciones de texto\*\*/, `**${OPS.length} operaciones de texto**`);
   return `${head}\n\n${tables()}\n\n${readme.slice(readme.indexOf(END))}`;
 }
