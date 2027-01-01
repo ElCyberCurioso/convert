@@ -8,7 +8,7 @@
 // El workflow de GitHub Actions ejecuta ambos pasos antes de publicar.
 
 import { cpSync, mkdirSync, rmSync, existsSync, readdirSync, statSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, resolve, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -32,16 +32,6 @@ const avifSingleThread = (src) => src.replace(
   'const threads = async () => false;',
 );
 
-// exec() y ffprobe() terminan lanzando una excepción desde C (exit) y el puntero de
-// pila de WebAssembly no vuelve a su sitio: cada ejecución pierde un poco y, tras unas
-// cuantas conversiones, ffmpeg muere con «memory access out of bounds». Se restaura aquí.
-const ffmpegStack = (src) => {
-  const out = src.replace(/try\{Module\["_(ffmpeg|ffprobe)"\]\(args\.length,stringsToPtr\(args\)\)\}catch\(e\)\{if\(!e\.message\.startsWith\("Aborted"\)\)\{throw e\}\}/g,
-    (m) => `const sp=stackSave();${m}finally{stackRestore(sp)}`);
-  if (out.split('finally{stackRestore(sp)}').length !== 3) throw new Error('El núcleo de ffmpeg ha cambiado: revisa el parche de la pila (ffmpegStack).');
-  return out;
-};
-
 // fontkit importa «pako» (nombre de paquete): se sustituye por fflate local
 const fontkitPako = (src) => src.replace(
   /import (\w+) ?from ?["']pako["'];?/,
@@ -50,10 +40,10 @@ const fontkitPako = (src) => src.replace(
 
 // [origen relativo a node_modules, destino relativo a vendor, transformación?]
 const FILES = [
-  // ffmpeg.wasm: clase, utilidades y núcleo (~32 MB, solo se descarga al usarlo)
+  // ffmpeg.wasm: clase, utilidades y núcleo (~33 MB, solo se descarga al usarlo)
   ['@ffmpeg/ffmpeg/dist/esm', 'ffmpeg'],
   ['@ffmpeg/util/dist/esm', 'ffmpeg-util'],
-  ['@ffmpeg/core/dist/esm/ffmpeg-core.js', 'ffmpeg-core/ffmpeg-core.js', ffmpegStack],
+  ['@ffmpeg/core/dist/esm/ffmpeg-core.js', 'ffmpeg-core/ffmpeg-core.js'],
   ['@ffmpeg/core/dist/esm/ffmpeg-core.wasm', 'ffmpeg-core/ffmpeg-core.wasm'],
   // PDF
   ['pdfjs-dist/build/pdf.min.mjs', 'pdfjs/pdf.min.mjs'],
@@ -138,7 +128,8 @@ for (const [from, to, transform] of FILES) {
   if (transform) {
     writeFileSync(dst, transform(readFileSync(src, 'utf8')));
   } else {
-    cpSync(src, dst, { recursive: true, filter: (p) => !/\.(d\.ts|d\.cts|d\.mts|map)$/.test(p) });
+    // Ni tipos ni source maps, ni las variantes para Node (node/ o node.js) de algunos paquetes
+    cpSync(src, dst, { recursive: true, filter: (p) => !/\.(d\.ts|d\.cts|d\.mts|map)$/.test(p) && !/^node(\.js)?$/.test(relative(src, p)) });
   }
   total += size(dst);
 }

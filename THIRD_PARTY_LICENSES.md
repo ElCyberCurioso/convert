@@ -8,7 +8,7 @@ de cada licencia se publica en `vendor/licenses/`.
 | Componente | Licencia | Uso en Converter |
 |---|---|---|
 | [ffmpeg.wasm](https://github.com/ffmpegwasm/ffmpeg.wasm) (`@ffmpeg/ffmpeg`, `@ffmpeg/util`) | MIT | Envoltorio de ffmpeg en el navegador |
-| [ffmpeg-core](https://github.com/ffmpegwasm/ffmpeg.wasm) (`@ffmpeg/core`) | **GPL-2.0-or-later** (incluye x264, x265, LAME, libvpx, Opus, Vorbis, Theora, libwebp) | Audio y vídeo |
+| [ffmpeg-core](https://github.com/ffmpegwasm/ffmpeg.wasm) (`@ffmpeg/core`) | **GPL-2.0-or-later** (incluye x264, LAME, libvpx, dav1d, Opus, Vorbis, Theora, libwebp, libass, FreeType, HarfBuzz, FriBidi, zimg) | Audio y vídeo |
 | [pdf.js](https://github.com/mozilla/pdf.js) (`pdfjs-dist`) | Apache-2.0 | Lectura de PDF (texto y páginas) |
 | [pdf-lib](https://github.com/Hopding/pdf-lib) | MIT | Creación de PDF |
 | [@pdf-lib/fontkit](https://github.com/Hopding/fontkit) | MIT | Fuentes en PDF (su import de `pako` se sustituye por fflate) |
@@ -41,9 +41,7 @@ de cada licencia se publica en `vendor/licenses/`.
 distribuyes ese binario, así que se aplican las condiciones de la GPL a ese
 componente: su código fuente y las instrucciones de compilación están en
 <https://github.com/ffmpegwasm/ffmpeg.wasm>. El resto de Converter se comunica
-con él a través de un Worker. El binario no se modifica; a su cargador
-(`ffmpeg-core.js`) se le añade la restauración de la pila tras cada ejecución, en la
-función `ffmpegStack` de `scripts/vendor.mjs`.
+con él a través de un Worker y lo distribuye sin modificar.
 
 *Esto no es asesoramiento legal; si el proyecto va a tener uso comercial, revisa
 las licencias con alguien especializado.*

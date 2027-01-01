@@ -14,7 +14,7 @@ const VIDEO_OUT = ['mp4', 'webm', 'mkv', 'mov', 'avi', 'flv', 'wmv', 'mpeg', 'ts
 // ---------------------------------------------------------------- instancia
 
 let ffPromise = null;
-const CORE_SIZE = 32_232_419; // tamaño del .wasm sin comprimir, para el progreso
+const CORE_SIZE = 34_716_119; // tamaño del .wasm sin comprimir, para el progreso
 
 async function getFFmpeg(ctx) {
   if (!ffPromise) {
@@ -143,9 +143,6 @@ async function probe(path, ctx) {
 
 const crf264 = (q) => String(Math.round(18 + (1 - q) * 22)); // 18 (máx.) … 40
 const crfVpx = (q) => String(Math.round(10 + (1 - q) * 40)); // 10 … 50
-// El núcleo wasm tiene poca pila: con la complejidad por defecto (10), y desde 5,
-// libopus la desborda («memory access out of bounds»). Hasta 4 es estable.
-const LIBOPUS = ['-c:a', 'libopus', '-compression_level', '4'];
 const qscale = (q) => String(Math.round(2 + (1 - q) * 12)); // 2 … 14
 
 function scaleFilter(opts, info) {
@@ -163,7 +160,7 @@ function audioArgs(to, o) {
     case 'mp3': return ['-c:a', 'libmp3lame', '-b:a', ab, ...common];
     case 'wav': return ['-c:a', 'pcm_s16le', ...common];
     case 'ogg': return ['-c:a', 'libvorbis', '-b:a', ab, ...common];
-    case 'opus': return [...LIBOPUS, '-b:a', ab, ...common];
+    case 'opus': return ['-c:a', 'libopus', '-b:a', ab, ...common];
     case 'flac': return ['-c:a', 'flac', ...common];
     case 'm4a': return ['-c:a', 'aac', '-b:a', ab, '-movflags', '+faststart', ...common];
     case 'aac': return ['-c:a', 'aac', '-b:a', ab, '-f', 'adts', ...common];
@@ -192,7 +189,7 @@ function videoArgs(to, o, info) {
     case '3gp': return [...x264, '-profile:v', 'baseline', ...withVf([even]),
       ...(info.audio ? ['-c:a', 'aac', '-b:a', '96k', '-ac', '2', '-ar', '44100'] : ['-an'])];
     case 'webm': return ['-c:v', 'libvpx', '-deadline', 'realtime', '-cpu-used', '8', '-crf', crfVpx(q), '-b:v', '4M',
-      ...withVf(), ...(info.audio ? [...LIBOPUS, '-b:a', ab] : ['-an'])];
+      ...withVf(), ...(info.audio ? ['-c:a', 'libopus', '-b:a', ab] : ['-an'])];
     case 'avi': return ['-c:v', 'mpeg4', '-vtag', 'xvid', '-q:v', qscale(q), ...withVf([even]),
       ...(info.audio ? ['-c:a', 'libmp3lame', '-b:a', ab] : ['-an'])];
     case 'wmv': return ['-c:v', 'wmv2', '-q:v', qscale(q), ...withVf([even]), ...(info.audio ? ['-c:a', 'wmav2', '-b:a', ab] : ['-an'])];
